@@ -57,11 +57,15 @@ export class LocalEvidenceStore implements EvidenceStore {
       await file.close();
     }
     // Persist the directory entry as well as file bytes before acknowledging upload.
-    const directory = await open(dirname(path), 'r');
-    try {
-      await directory.sync();
-    } finally {
-      await directory.close();
+    // Windows cannot fsync a directory handle (it fails with EPERM), and the file
+    // itself has already been synced above, so the directory sync is skipped there.
+    if (process.platform !== 'win32') {
+      const directory = await open(dirname(path), 'r');
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
+      }
     }
   }
   async read(key: string) {

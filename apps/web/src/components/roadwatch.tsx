@@ -47,6 +47,7 @@ import {
   Radio,
   RefreshCw,
   Route,
+  ScanLine,
   Search,
   Settings2,
   ShieldCheck,
@@ -61,6 +62,8 @@ import {
 } from 'lucide-react';
 import { api, ApiError, download, write } from '@/lib/api';
 import RoadMap from './road-map';
+import Analytics from './analytics';
+import DetectionWorkspace from './detection';
 import { Badge, Empty, ErrorMessage, Submit, Field, Dialog } from './ui';
 import {
   Alerts,
@@ -90,13 +93,14 @@ type Calibration = {
 type Modal = 'report' | 'device' | 'survey' | 'import' | 'work-order' | null;
 type Notice = { text: string; kind: 'success' | 'error' };
 const labels: Record<string, string> = {
-  overview: 'Overview',
+  overview: 'Dashboard',
+  detection: 'Pothole detection',
   defects: 'Defect review',
   roads: 'Road network',
   fleet: 'Fleet & devices',
   surveys: 'Surveys & capture',
   maintenance: 'Maintenance',
-  reports: 'Reports',
+  reports: 'Reports & analytics',
   settings: 'Administration',
 };
 const defectTypes = [
@@ -155,8 +159,14 @@ export function Login() {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  // The form must not submit until React is attached: a native submit would
+  // PUT THE PASSWORD INTO THE URL as a query string. Until hydration completes
+  // this handler simply refuses the submit.
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
   async function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!ready || busy) return;
     setError('');
     setBusy(true);
     const form = new FormData(event.currentTarget);
@@ -207,7 +217,12 @@ export function Login() {
         </div>
       </section>
       <section className="login-form-wrap">
-        <form className="login-form" onSubmit={login}>
+        <form
+          className="login-form"
+          onSubmit={login}
+          method="post"
+          action="/login"
+        >
           <div className="mobile-brand">
             <Brand />
           </div>
@@ -234,10 +249,14 @@ export function Login() {
               required
             />
           </Field>
-          <button className="button primary login-submit" disabled={busy}>
-            {busy ? <LoaderCircle size={18} className="spin" /> : null}
-            {busy ? 'Signing in…' : 'Sign in to workspace'}
-            <ArrowRight size={18} />
+          <button
+            className="button primary login-submit"
+            disabled={busy || !ready}
+            type="submit"
+          >
+            {busy || !ready ? <LoaderCircle size={18} className="spin" /> : null}
+            {busy ? 'Signing in…' : ready ? 'Sign in to workspace' : 'Preparing…'}
+            {ready && !busy ? <ArrowRight size={18} /> : null}
           </button>
           <p className="login-help">
             Use the account provided by your workspace administrator. Access and changes are
@@ -320,6 +339,7 @@ export default function RoadWatch({ section }: { section: string }) {
   const canReview = user ? ['admin', 'reviewer'].includes(user.role) : false;
   const nav = [
     { key: 'overview', icon: Gauge },
+    { key: 'detection', icon: ScanLine },
     { key: 'defects', icon: CircleAlert },
     { key: 'roads', icon: Route },
     { key: 'fleet', icon: Truck },
@@ -624,6 +644,13 @@ export default function RoadWatch({ section }: { section: string }) {
                   onReview={() => router.push(`/defects?id=${selected?.id ?? ''}`)}
                 />
               )}
+              {section === 'detection' && (
+                <DetectionWorkspace
+                  data={data}
+                  notify={notify}
+                  onUploadComplete={() => changed('Detection page refreshed.')}
+                />
+              )}
               {section === 'defects' && (
                 <Defects
                   data={data}
@@ -643,7 +670,7 @@ export default function RoadWatch({ section }: { section: string }) {
               )}
               {section === 'reports' &&
                 (canExport ? (
-                  <Reports data={data} notify={notify} />
+                  <Analytics data={data} notify={notify} />
                 ) : (
                   <section className="content-panel">
                     <Empty icon={<ShieldCheck size={27} />} title="Export access required">

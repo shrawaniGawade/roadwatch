@@ -6,6 +6,7 @@ import '@fontsource/manrope/700.css';
 import '@fontsource/manrope/800.css';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './globals.css';
+import './analytics.css';
 
 export const metadata: Metadata = {
   title: { default: 'RoadWatch — Road condition intelligence', template: '%s | RoadWatch' },
