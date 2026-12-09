@@ -64,6 +64,8 @@ import { api, ApiError, download, write } from '@/lib/api';
 import RoadMap from './road-map';
 import Analytics from './analytics';
 import DetectionWorkspace from './detection';
+import ReportIssue from './report-issue';
+import { PriorityAlerts, StepNav, workflowSteps } from './workflow';
 import { Badge, Empty, ErrorMessage, Submit, Field, Dialog } from './ui';
 import {
   Alerts,
@@ -100,7 +102,8 @@ const labels: Record<string, string> = {
   fleet: 'Fleet & devices',
   surveys: 'Surveys & capture',
   maintenance: 'Maintenance',
-  reports: 'Reports & analytics',
+  reports: 'Report analysis',
+  'report-issue': 'Report an issue',
   settings: 'Administration',
 };
 const defectTypes = [
@@ -217,12 +220,7 @@ export function Login() {
         </div>
       </section>
       <section className="login-form-wrap">
-        <form
-          className="login-form"
-          onSubmit={login}
-          method="post"
-          action="/login"
-        >
+        <form className="login-form" onSubmit={login} method="post" action="/login">
           <div className="mobile-brand">
             <Brand />
           </div>
@@ -249,11 +247,7 @@ export function Login() {
               required
             />
           </Field>
-          <button
-            className="button primary login-submit"
-            disabled={busy || !ready}
-            type="submit"
-          >
+          <button className="button primary login-submit" disabled={busy || !ready} type="submit">
             {busy || !ready ? <LoaderCircle size={18} className="spin" /> : null}
             {busy ? 'Signing in…' : ready ? 'Sign in to workspace' : 'Preparing…'}
             {ready && !busy ? <ArrowRight size={18} /> : null}
@@ -337,16 +331,7 @@ export default function RoadWatch({ section }: { section: string }) {
   const canReport = user ? ['admin', 'planner', 'reviewer', 'crew'].includes(user.role) : false;
   const canPlan = user ? ['admin', 'planner'].includes(user.role) : false;
   const canReview = user ? ['admin', 'reviewer'].includes(user.role) : false;
-  const nav = [
-    { key: 'overview', icon: Gauge },
-    { key: 'detection', icon: ScanLine },
-    { key: 'defects', icon: CircleAlert },
-    { key: 'roads', icon: Route },
-    { key: 'fleet', icon: Truck },
-    { key: 'surveys', icon: Camera },
-    { key: 'maintenance', icon: Wrench },
-    { key: 'reports', icon: FileChartColumn },
-  ];
+  const steps = workflowSteps(data);
   async function logout() {
     setLogoutBusy(true);
     try {
@@ -384,19 +369,40 @@ export default function RoadWatch({ section }: { section: string }) {
           <ChevronDown size={14} />
         </div>
         <nav aria-label="Main navigation">
-          {nav.map((item) => (
-            <Link
-              key={item.key}
-              className={`nav-item ${section === item.key ? 'active' : ''}`}
-              href={item.key === 'overview' ? '/' : `/${item.key}`}
-              onClick={() => setSidebar(false)}
-            >
-              <item.icon size={19} />
-              <span>{labels[item.key]}</span>
-              {item.key === 'defects' && pending > 0 && (
-                <span className="nav-count">{pending}</span>
-              )}
-            </Link>
+          <Link
+            className={`nav-item ${section === 'overview' ? 'active' : ''}`}
+            href="/"
+            onClick={() => setSidebar(false)}
+          >
+            <Gauge size={19} />
+            <span>{labels.overview}</span>
+          </Link>
+          <StepNav
+            steps={steps}
+            section={section}
+            pending={pending}
+            onNavigate={() => setSidebar(false)}
+          />
+          {(
+            [
+              ['Maintenance', 'maintenance', Wrench],
+              ['Report analysis', 'reports', FileChartColumn],
+              ['Report an issue', 'report-issue', Camera],
+            ] as const
+          ).map(([group, key, Icon]) => (
+            <div className="nav-group" key={key}>
+              <div className="nav-group-head">
+                <span>{group}</span>
+              </div>
+              <Link
+                className={`nav-item ${section === key ? 'active' : ''}`}
+                href={`/${key}`}
+                onClick={() => setSidebar(false)}
+              >
+                <Icon size={19} />
+                <span>{labels[key]}</span>
+              </Link>
+            </div>
           ))}
         </nav>
         <div className="sidebar-bottom">
@@ -545,7 +551,10 @@ export default function RoadWatch({ section }: { section: string }) {
                       fleet: 'Your eyes on the road, connected to one workspace.',
                       surveys: 'Capture road evidence and follow every processing step.',
                       maintenance: 'From confirmed defect to an independently verified repair.',
-                      reports: 'Clear evidence for field teams, planners, and road owners.',
+                      reports:
+                        'Understand the numbers: what was found, where, and how reliable it is.',
+                      'report-issue':
+                        'Three steps: mark the spot, take a photo, send it for detection.',
                       settings: 'Manage your organization and trace changes across the workspace.',
                     } as Record<string, string>
                   )[section]
@@ -610,6 +619,7 @@ export default function RoadWatch({ section }: { section: string }) {
               )}
             </div>
           </div>
+          <PriorityAlerts data={data} role={user?.role} />
           {data?.isDemo && (
             <div className="demo-banner">
               <Layers size={15} />
@@ -664,6 +674,14 @@ export default function RoadWatch({ section }: { section: string }) {
               {section === 'fleet' && <Fleet data={data} user={user} changed={changed} />}
               {section === 'surveys' && (
                 <Surveys data={data} user={user} changed={changed} notify={notify} />
+              )}
+              {section === 'report-issue' && (
+                <ReportIssue
+                  data={data}
+                  role={user?.role}
+                  notify={notify}
+                  onDone={() => reload()}
+                />
               )}
               {section === 'maintenance' && (
                 <Maintenance data={data} user={user} changed={changed} />

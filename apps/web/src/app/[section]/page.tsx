@@ -12,6 +12,7 @@ const sections = [
   'surveys',
   'maintenance',
   'reports',
+  'report-issue',
   'settings',
 ];
 

@@ -77,7 +77,8 @@ test('operator signs in, loads the real road map and can navigate every workspac
     ['fleet', 'Fleet & devices'],
     ['surveys', 'Surveys & capture'],
     ['maintenance', 'Maintenance'],
-    ['reports', 'Reports'],
+    ['reports', 'Report analysis'],
+    ['report-issue', 'Report an issue'],
     ['settings', 'Administration'],
   ]) {
     await page.goto('/' + route);

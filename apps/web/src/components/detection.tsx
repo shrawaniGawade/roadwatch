@@ -10,12 +10,14 @@ import {
   Clock3,
   FileWarning,
   ImageIcon,
+  ImageOff,
   LoaderCircle,
   ScanLine,
   ShieldCheck,
   Trash2,
   Upload,
   Video,
+  X,
 } from 'lucide-react';
 
 type Detection = {
@@ -32,8 +34,18 @@ type JobResult = {
   model?: { name: string; version: string; validationStatus?: string };
   detections?: Detection[];
   quality?: { eligible: boolean; reasons?: string[] };
+  /** Optional pipeline signal. Only an explicit `isRoad: false` counts as "not a road". */
+  scene?: { isRoad?: boolean };
   frameCount?: number;
 };
+
+const NOT_ROAD_REASONS = ['not_a_road', 'not_road'];
+/** True only when the pipeline itself says the image is not a road. Never inferred in the UI. */
+const isNotRoad = (r?: JobResult | null) =>
+  Boolean(
+    r &&
+    (r.scene?.isRoad === false || r.quality?.reasons?.some((x) => NOT_ROAD_REASONS.includes(x))),
+  );
 
 type Job = {
   id: string;
@@ -84,7 +96,9 @@ export default function DetectionWorkspace({
   const [activeId, setActiveId] = useState('');
   const [startingSurvey, setStartingSurvey] = useState(false);
   const [surveyName, setSurveyName] = useState('');
+  const [dismissedNotices, setDismissedNotices] = useState<string[]>([]);
   const input = useRef<HTMLInputElement>(null);
+  const noticeClose = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!surveyId && openSurveys[0]) setSurveyId(openSurveys[0].id);
@@ -208,6 +222,23 @@ export default function DetectionWorkspace({
   const active = jobs.find((j) => j.id === activeId);
   const queued = jobs.filter((j) => ['queued', 'processing'].includes(j.status)).length;
   const failedJobs = jobs.filter((j) => j.status === 'failed').length;
+  const notRoad = isNotRoad(active?.result);
+  const noPothole = Boolean(active?.result && !notRoad && !active.result.detections?.length);
+  const noticeOpen = (notRoad || noPothole) && !!active && !dismissedNotices.includes(active.id);
+
+  const closeNotice = useCallback(() => {
+    if (active) setDismissedNotices((ids) => [...ids, active.id]);
+  }, [active]);
+
+  useEffect(() => {
+    if (!noticeOpen) return;
+    noticeClose.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeNotice();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [noticeOpen, closeNotice]);
 
   return (
     <div className="detection">
@@ -219,9 +250,9 @@ export default function DetectionWorkspace({
           </span>
           <h2>Upload road evidence. Review what the model reports.</h2>
           <p>
-            Evidence is stored privately with a SHA-256 checksum and queued for the vision
-            service. When no approved model is configured the job waits instead of guessing —
-            this page never shows a detection the pipeline did not return.
+            Evidence is stored privately with a SHA-256 checksum and queued for the vision service.
+            When no approved model is configured the job waits instead of guessing — this page never
+            shows a detection the pipeline did not return.
           </p>
         </div>
         <dl className="detection-stats">
@@ -377,9 +408,7 @@ export default function DetectionWorkspace({
             </button>
           </div>
           {!openSurveys.length && (
-            <p className="field-hint">
-              An open survey is required before evidence can be queued.
-            </p>
+            <p className="field-hint">An open survey is required before evidence can be queued.</p>
           )}
         </section>
 
@@ -406,8 +435,8 @@ export default function DetectionWorkspace({
               <strong>Waiting for the vision service</strong>
               <p>
                 Job <code>{active.id.slice(0, 8)}</code> is <b>{human(active.status)}</b>. The
-                evidence is stored and will be processed once an approved model is available.
-                No result is invented in the meantime.
+                evidence is stored and will be processed once an approved model is available. No
+                result is invented in the meantime.
               </p>
             </div>
           )}
@@ -437,7 +466,27 @@ export default function DetectionWorkspace({
                 )}
               </div>
 
-              {active.result.detections?.length ? (
+              {notRoad ? (
+                <div className="detection-none is-not-road" role="status">
+                  <ImageOff size={16} />
+                  <div>
+                    <p>
+                      <b>This is not a road image.</b> It was not checked for potholes. Upload a
+                      clear photo of the road surface.
+                    </p>
+                    {!noticeOpen && (
+                      <button
+                        className="button secondary small"
+                        onClick={() =>
+                          setDismissedNotices((ids) => ids.filter((id) => id !== active.id))
+                        }
+                      >
+                        View details
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : active.result.detections?.length ? (
                 <>
                   <ul className="detection-list">
                     {active.result.detections.map((det, i) => (
@@ -448,7 +497,7 @@ export default function DetectionWorkspace({
                       </li>
                     ))}
                   </ul>
-                  {"bbox" in (active.result.detections[0] ?? {}) && (
+                  {'bbox' in (active.result.detections[0] ?? {}) && (
                     <p className="field-hint">
                       Bounding boxes are returned by the model. Draw them over the original image
                       once segmentation masks are supplied by the trained model.
@@ -456,11 +505,28 @@ export default function DetectionWorkspace({
                   )}
                 </>
               ) : (
-                <p className="detection-none">
+                <div className="detection-none" role="status">
                   <FileWarning size={16} />
-                  The model reported no detections above its threshold. That does not prove the
-                  road is undamaged.
-                </p>
+                  <div>
+                    <p>
+                      <b>No pothole detected.</b> The model reported no detections above its
+                      threshold. That does not prove the road is undamaged.
+                    </p>
+                    {active.result.quality?.eligible === false && (
+                      <p>The evidence was flagged as low quality, which can hide damage.</p>
+                    )}
+                    {!noticeOpen && (
+                      <button
+                        className="button secondary small"
+                        onClick={() =>
+                          setDismissedNotices((ids) => ids.filter((id) => id !== active.id))
+                        }
+                      >
+                        View details
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
 
               {active.result.quality?.reasons?.length ? (
@@ -522,7 +588,10 @@ export default function DetectionWorkspace({
                     <td>{new Date(job.createdAt).toLocaleString('en-IN')}</td>
                     <td className="job-detail">{job.error || job.pipelineVersion || '—'}</td>
                     <td className="job-actions">
-                      <button className="button secondary small" onClick={() => setActiveId(job.id)}>
+                      <button
+                        className="button secondary small"
+                        onClick={() => setActiveId(job.id)}
+                      >
                         View
                       </button>
                       {job.status === 'failed' && (
@@ -544,6 +613,128 @@ export default function DetectionWorkspace({
           </div>
         )}
       </section>
+
+      {noticeOpen && active?.result && (
+        <div className="notice-backdrop" onClick={closeNotice}>
+          <aside
+            className={`notice-drawer ${notRoad ? 'is-not-road' : ''}`}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="notice-title"
+            aria-describedby="notice-desc"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="notice-head">
+              <span className="notice-icon">
+                {notRoad ? <ImageOff size={22} /> : <FileWarning size={22} />}
+              </span>
+              <div>
+                <span className="notice-eyebrow">
+                  {notRoad ? 'Image not accepted' : 'Result needs review'}
+                </span>
+                <h3 id="notice-title">
+                  {notRoad ? 'This is not a road image' : 'No pothole detected'}
+                </h3>
+              </div>
+              <button
+                ref={noticeClose}
+                className="notice-x"
+                onClick={closeNotice}
+                aria-label="Close notice"
+              >
+                <X size={18} />
+              </button>
+            </header>
+
+            <p id="notice-desc" className="notice-lead">
+              {notRoad ? (
+                <>
+                  The image does not appear to show a road, so it was{' '}
+                  <b>not checked for potholes</b>. Upload a clear, well-lit photo of the road
+                  surface.
+                </>
+              ) : (
+                <>
+                  The model reported no detections above its threshold.{' '}
+                  <b>That does not prove the road is undamaged.</b>
+                </>
+              )}
+            </p>
+
+            <dl className="notice-facts">
+              <div>
+                <dt>Model</dt>
+                <dd>
+                  {active.result.model?.name ?? 'Unnamed model'}
+                  {active.result.model?.version ? ` v${active.result.model.version}` : ''}
+                </dd>
+              </div>
+              <div>
+                <dt>Validation</dt>
+                <dd>{human(active.result.model?.validationStatus)}</dd>
+              </div>
+              <div>
+                <dt>Frames examined</dt>
+                <dd>{active.result.frameCount ?? '—'}</dd>
+              </div>
+              <div>
+                <dt>Evidence quality</dt>
+                <dd>
+                  {active.result.quality
+                    ? active.result.quality.eligible
+                      ? 'Eligible'
+                      : 'Flagged'
+                    : 'Not recorded'}
+                </dd>
+              </div>
+              <div>
+                <dt>Job</dt>
+                <dd>
+                  <code>{active.id.slice(0, 8)}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>Pipeline</dt>
+                <dd>{active.pipelineVersion || 'Unversioned'}</dd>
+              </div>
+            </dl>
+
+            {!notRoad && active.result.quality?.reasons?.length ? (
+              <div className="notice-block">
+                <strong>Quality notes</strong>
+                <ul>
+                  {active.result.quality.reasons.map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            <div className="notice-block">
+              <strong>{notRoad ? 'What to do next' : 'Before treating this road as clear'}</strong>
+              {notRoad ? (
+                <ul>
+                  <li>Point the camera at the road surface, not the surroundings.</li>
+                  <li>Keep the pothole area in the frame, in good light.</li>
+                  <li>Upload the new photo as a fresh job.</li>
+                </ul>
+              ) : (
+                <ul>
+                  <li>The model can miss damage it was not trained on or cannot see.</li>
+                  <li>Poor light, blur, or a bad camera angle lowers what it can detect.</li>
+                  <li>Confirm with a field inspection or a clearer capture.</li>
+                </ul>
+              )}
+            </div>
+
+            <footer className="notice-actions">
+              <button className="button primary" onClick={closeNotice}>
+                I understand
+              </button>
+            </footer>
+          </aside>
+        </div>
+      )}
 
       <p className="analytics-disclaimer">
         <CircleAlert size={15} />
