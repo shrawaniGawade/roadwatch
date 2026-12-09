@@ -164,11 +164,16 @@ export class FindingsService {
           lengthM: z.number().finite().positive().max(1000).optional(),
           widthM: z.number().finite().positive().max(100).optional(),
           depthMm: z.number().finite().positive().max(3000).optional(),
+          areaM2: z.number().finite().positive().max(100000).optional(),
           note: z.string().trim().min(5).max(2000),
         })
         .strict()
         .refine(
-          (v) => v.lengthM !== undefined || v.widthM !== undefined || v.depthMm !== undefined,
+          (v) =>
+            v.lengthM !== undefined ||
+            v.widthM !== undefined ||
+            v.depthMm !== undefined ||
+            v.areaM2 !== undefined,
           {
             message: 'Enter at least one field estimate.',
           },
@@ -186,14 +191,20 @@ export class FindingsService {
         d.width = estimatedMeasurement(input.widthM, 'm', 'reviewer_field_estimate');
       if (input.depthMm !== undefined)
         d.depth = estimatedMeasurement(input.depthMm, 'mm', 'reviewer_field_estimate');
-      d.area =
-        d.length.value != null && d.width.value != null
-          ? estimatedMeasurement(
-              d.length.value * d.width.value,
-              'm2',
-              'manual_bounding_rectangle_estimate',
-            )
-          : unknownMeasurement('m2');
+      // An entered area wins. Otherwise a changed length or width re-derives a rectangle area
+      // when both are known. Editing depth alone must not discard the existing area.
+      if (input.areaM2 !== undefined)
+        d.area = estimatedMeasurement(input.areaM2, 'm2', 'reviewer_field_estimate');
+      else if (
+        (input.lengthM !== undefined || input.widthM !== undefined) &&
+        d.length.value != null &&
+        d.width.value != null
+      )
+        d.area = estimatedMeasurement(
+          d.length.value * d.width.value,
+          'm2',
+          'manual_bounding_rectangle_estimate',
+        );
       const settings = await this.assets.settings(actor, c);
       const priorityInputs = (d as typeof d & { priorityInputs?: PriorityInput }).priorityInputs;
       d.assessment = assessmentFor(
@@ -213,7 +224,12 @@ export class FindingsService {
       await audit(c, actor, 'defect.measurements_estimated', 'defect', id, {
         note: input.note,
         version: d.version,
-        values: { lengthM: input.lengthM, widthM: input.widthM, depthMm: input.depthMm },
+        values: {
+          lengthM: input.lengthM,
+          widthM: input.widthM,
+          depthMm: input.depthMm,
+          areaM2: input.areaM2,
+        },
         method: 'reviewer_field_estimate',
         verified: false,
       });

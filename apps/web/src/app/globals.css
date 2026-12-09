@@ -3546,3 +3546,135 @@ input[type='file']::file-selector-button {
     flex-wrap: wrap;
   }
 }
+
+/* defect review: all detected parts on one photo */
+.parts-view {
+  padding: 16px 18px 18px;
+  display: grid;
+  gap: 12px;
+}
+.parts-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 14px;
+}
+.parts-heading strong {
+  font-size: 12px;
+}
+.parts-heading span {
+  font-size: 10px;
+  color: var(--muted);
+}
+.parts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 7px;
+}
+.parts-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.parts-list li.selected {
+  border-color: #9db9f3;
+  background: #f5f8ff;
+}
+.parts-list li.own {
+  box-shadow: inset 3px 0 var(--navy);
+}
+.part-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.part-swatch {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+}
+.part-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.part-info strong {
+  font-size: 12px;
+}
+.part-info small {
+  font-size: 10px;
+  color: #62728a;
+}
+.part-status {
+  padding-right: 12px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.part-status em {
+  color: var(--muted);
+  font-style: normal;
+}
+.part-status .text-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.parts-place {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  font-size: 10.5px;
+  color: #62728a;
+}
+.parts-place a {
+  color: var(--blue);
+  font-weight: 700;
+}
+.part-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.part-chip span {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+.measurement-editor h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.measurement-px {
+  margin: 0 0 12px;
+  padding: 8px 11px;
+  font-size: 10.5px;
+  color: #4b5b73;
+  background: #f4f7fb;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}

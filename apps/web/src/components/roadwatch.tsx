@@ -63,6 +63,8 @@ import { api, ApiError, download, write } from '@/lib/api';
 import RoadMap from './road-map';
 import Analytics from './analytics';
 import DetectionPopup from './detection-popup';
+import DefectParts, { partColor, type DefectWithSource } from './defect-parts';
+import MeasurementEditor from './measurement-editor';
 import ReportIssue from './report-issue';
 import { PriorityAlerts, StepNav, workflowSteps } from './workflow';
 import { Badge, Empty, ErrorMessage, Submit, Field, Dialog } from './ui';
@@ -1079,12 +1081,36 @@ function Defects({
   const [action, setAction] = useState('confirm');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [jobs, setJobs] = useState<ProcessingJob[]>([]);
+  const stamp = (d: Defect) => Date.parse(d.observedAt) || Date.parse(d.updatedAt) || 0;
+  // Newest evidence first. Ties fall back to the last update, then the code, so the order is stable.
   const visible = data.defects
     .filter((d) => status === 'all' || (status === 'open' ? activeDefect(d) : d.status === status))
-    .filter((d) =>
-      `${d.code} ${d.roadName} ${d.type}`.toLowerCase().includes(search.toLowerCase()),
+    .filter((d) => `${d.code} ${d.roadName} ${d.type}`.toLowerCase().includes(search.toLowerCase()))
+    .sort(
+      (a, b) =>
+        stamp(b) - stamp(a) ||
+        (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) ||
+        a.code.localeCompare(b.code),
     );
-  const current = selected ?? visible[0];
+  const current = (selected ?? visible[0]) as DefectWithSource | undefined;
+  const jobFor = (d?: DefectWithSource) => jobs.find((j) => j.id === d?.jobId);
+  const currentJob = jobFor(current);
+  const loadJobs = useCallback(async () => {
+    try {
+      setJobs(await api<ProcessingJob[]>('/jobs'));
+    } catch {
+      /* The parts view is optional. The photo still shows without it. */
+    }
+  }, []);
+  useEffect(() => {
+    void loadJobs();
+  }, [loadJobs, data.defects.length]);
+  useEffect(() => {
+    // A defect from a photo whose job is not loaded yet: fetch again once.
+    if (current?.jobId && !jobs.some((j) => j.id === current.jobId)) void loadJobs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.id]);
   useEffect(() => {
     setError('');
     setAction(current && ['rejected', 'closed'].includes(current.status) ? 'reopen' : 'confirm');
@@ -1106,27 +1132,6 @@ function Defects({
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Review could not be saved.');
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function recordMeasurements(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!current) return;
-    const form = new FormData(event.currentTarget);
-    setBusy(true);
-    setError('');
-    try {
-      await write(`/defects/${current.id}/measurements`, {
-        expectedVersion: current.version,
-        lengthM: numeric(form, 'lengthM'),
-        widthM: numeric(form, 'widthM'),
-        depthMm: numeric(form, 'depthMm'),
-        note: textField(form, 'measurementNote'),
-      });
-      await changed(`Field estimates saved for ${current.code}.`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Field estimates could not be saved.');
     } finally {
       setBusy(false);
     }
@@ -1186,6 +1191,16 @@ function Defects({
               <MapPin size={13} />
               {d.roadName}
             </p>
+            {(() => {
+              const src = d as DefectWithSource;
+              const total = jobFor(src)?.result?.detections?.length ?? 0;
+              return total > 1 && src.observationIndex != null ? (
+                <p className="part-chip">
+                  <span style={{ background: partColor(src.observationIndex) }} />
+                  Part {src.observationIndex + 1} of {total} in one photo
+                </p>
+              ) : null;
+            })()}
             <footer>
               <span>{chainage(d.chainageM)}</span>
               <Badge value={d.status} />
@@ -1215,7 +1230,15 @@ function Defects({
             <Badge value={current.priority} />
           </div>
           <div className="evidence-view">
-            {current.evidence?.length ? (
+            {currentJob?.result?.detections?.length ? (
+              <DefectParts
+                defect={current}
+                job={currentJob}
+                defects={data.defects}
+                onOpenDefect={onSelect}
+                canPlace={canReview}
+              />
+            ) : current.evidence?.length ? (
               current.evidence.map((evidence) => (
                 <EvidenceMedia key={evidence.id} evidence={evidence} code={current.code} />
               ))
@@ -1245,63 +1268,16 @@ function Defects({
             </div>
           </div>
           {canReview && ['candidate', 'confirmed'].includes(current.status) && (
-            <form
-              className="review-form"
-              onSubmit={recordMeasurements}
+            <MeasurementEditor
               key={`measure-${current.id}-${current.version}`}
-            >
-              <h3>Add field estimates</h3>
-              <p>
-                Enter only dimensions checked at the road. Values stay marked estimated until
-                independently verified. Area is an estimated length × width rectangle.
-              </p>
-              <div className="form-grid">
-                <Field label="Length (m)">
-                  <input
-                    name="lengthM"
-                    type="number"
-                    step="any"
-                    min="0.001"
-                    max="1000"
-                    placeholder="Unknown"
-                  />
-                </Field>
-                <Field label="Width (m)">
-                  <input
-                    name="widthM"
-                    type="number"
-                    step="any"
-                    min="0.001"
-                    max="100"
-                    placeholder="Unknown"
-                  />
-                </Field>
-                <Field label="Depth (mm)">
-                  <input
-                    name="depthMm"
-                    type="number"
-                    step="any"
-                    min="0.1"
-                    max="3000"
-                    placeholder="Unknown"
-                  />
-                </Field>
-                <Field label="How were these values estimated?" wide>
-                  <textarea
-                    name="measurementNote"
-                    minLength={5}
-                    maxLength={2000}
-                    rows={2}
-                    required
-                    placeholder="Describe the field measurement or reference used…"
-                  />
-                </Field>
-              </div>
-              <ErrorMessage>{error}</ErrorMessage>
-              <div className="form-actions">
-                <Submit busy={busy}>Save field estimates</Submit>
-              </div>
-            </form>
+              defect={current}
+              part={
+                current.observationIndex != null
+                  ? currentJob?.result?.detections?.[current.observationIndex]
+                  : undefined
+              }
+              onSaved={changed}
+            />
           )}
           <div className="detail-section two-column">
             <div>

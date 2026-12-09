@@ -112,3 +112,45 @@ test('reviewer field estimates preserve unknown depth, derive estimated area, an
     }),
   );
 });
+
+test('reviewer can enter area directly, and editing depth alone keeps the existing area', async () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  const actor = { id, tenantId: id, role: 'reviewer', email: 'reviewer@example.test' };
+  const modelArea = { value: 0.4, unit: 'm2', status: 'estimated', method: 'model_calibrated' };
+  const make = () => ({
+    id,
+    version: 1,
+    status: 'candidate',
+    type: 'pothole',
+    length: unknownMeasurement('m'),
+    width: unknownMeasurement('m'),
+    depth: unknownMeasurement('mm'),
+    area: { ...modelArea },
+  });
+  const run = (defect, body) => {
+    const client = { query: async () => ({ rows: [] }) };
+    const service = new FindingsService(
+      { tx: async (callback) => callback(client) },
+      { get: async () => defect, settings: async () => ({ version: 1 }) },
+    );
+    return service.recordMeasurements(actor, id, {
+      expectedVersion: 1,
+      note: 'Tape at site',
+      ...body,
+    });
+  };
+  const depthOnly = await run(make(), { depthMm: 30 });
+  assert.equal(depthOnly.depth.value, 30);
+  assert.equal(depthOnly.area.value, 0.4);
+  assert.equal(depthOnly.area.method, 'model_calibrated');
+  const explicit = await run(make(), { areaM2: 0.75 });
+  assert.equal(explicit.area.value, 0.75);
+  assert.equal(explicit.area.status, 'estimated');
+  assert.equal(explicit.area.method, 'reviewer_field_estimate');
+  const both = await run(make(), { lengthM: 2, widthM: 0.5, areaM2: 0.8 });
+  assert.equal(both.area.value, 0.8);
+  const lengthOnly = await run(make(), { lengthM: 2 });
+  assert.equal(lengthOnly.area.value, 0.4);
+  await assert.rejects(run(make(), { areaM2: 0 }));
+  await assert.rejects(run(make(), {}));
+});
