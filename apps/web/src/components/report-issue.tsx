@@ -21,6 +21,7 @@ import { api, write } from '@/lib/api';
 import RoadMap from './road-map';
 import { Empty, ErrorMessage, Field } from './ui';
 import { blockers } from './workflow';
+import DetectionPopup from './detection-popup';
 
 type Point = { latitude: number; longitude: number };
 type PointSource = 'map' | 'mock';
@@ -90,12 +91,18 @@ export default function ReportIssue({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sent, setSent] = useState(false);
+  const [jobId, setJobId] = useState('');
+  const [popupOpen, setPopupOpen] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
 
   const canCapture = CAPTURE_ROLES.includes(role ?? '');
   const road = data.roads.find((r) => r.id === roadId);
-  const activeSurvey = data.surveys.find((s) => s.status === 'active');
+  // Reuse an open survey only if it covers the chosen road (or has no road limit).
+  const activeSurvey = data.surveys.find(
+    (s) =>
+      s.status === 'active' && (!s.roadIds?.length || (!!roadId && s.roadIds.includes(roadId))),
+  );
   const blocking = blockers(data).filter((b) => b.severity === 'error');
   const offRoadM = useMemo(
     () => (point && road ? Math.round(distanceToRoadM(point, road)) : null),
@@ -218,8 +225,12 @@ export default function ReportIssue({
       form.set('capturedAt', new Date(file.lastModified || Date.now()).toISOString());
       form.set('latitude', String(point.latitude));
       form.set('longitude', String(point.longitude));
-      await api('/uploads', { method: 'POST', body: form });
-      notify('Issue sent. The model will check the photo.');
+      const uploaded = await api<{ jobId?: string }>('/uploads', { method: 'POST', body: form });
+      notify('Issue sent. The model is checking the photo.');
+      if (uploaded?.jobId) {
+        setJobId(uploaded.jobId);
+        setPopupOpen(true);
+      }
       setSent(true);
       await onDone();
     } catch (e) {
@@ -235,6 +246,8 @@ export default function ReportIssue({
     setPoint(null);
     setPhoto(null);
     setSent(false);
+    setJobId('');
+    setPopupOpen(false);
     setError('');
   }
 
@@ -266,24 +279,29 @@ export default function ReportIssue({
 
   if (sent)
     return (
-      <section className="content-panel">
-        <div className="issue-done">
-          <CheckCircle2 size={38} />
-          <h2>Issue sent</h2>
-          <p>
-            The photo is stored and queued for the detection model. Open Pothole detection to read
-            the result.
-          </p>
-          <div className="issue-done-actions">
-            <button className="button secondary" onClick={reset}>
-              Report another
-            </button>
-            <Link className="button primary" href="/detection">
-              View detection result
-            </Link>
+      <>
+        <section className="content-panel">
+          <div className="issue-done">
+            <CheckCircle2 size={38} />
+            <h2>Issue sent</h2>
+            <p>
+              The photo is saved and the model is checking it. The result opens in a pop-up. You can
+              find it later under Surveys &amp; capture.
+            </p>
+            <div className="issue-done-actions">
+              <button className="button secondary" onClick={reset}>
+                Report another
+              </button>
+              {jobId && (
+                <button className="button primary" onClick={() => setPopupOpen(true)}>
+                  Show result
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      </section>
+        </section>
+        {jobId && popupOpen && <DetectionPopup jobId={jobId} onClose={() => setPopupOpen(false)} />}
+      </>
     );
 
   return (

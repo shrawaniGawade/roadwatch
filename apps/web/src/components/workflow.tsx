@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import type { DashboardData } from '@roadwatch/domain';
-import { Check, CircleAlert, TriangleAlert, X } from 'lucide-react';
+import { CircleAlert, TriangleAlert, X } from 'lucide-react';
 import { Dialog } from './ui';
 
 /**
@@ -22,7 +22,6 @@ export function workflowSteps(data: DashboardData | null): WorkflowStep[] {
   const roads = data?.roads.length ?? 0;
   const devices = data?.devices.length ?? 0;
   const surveys = data?.surveys.length ?? 0;
-  const processed = data?.surveys.some((s) => s.framesProcessed > 0) ?? false;
   const reviewed = data?.defects.some((d) => d.status !== 'candidate') ?? false;
   return [
     {
@@ -43,18 +42,11 @@ export function workflowSteps(data: DashboardData | null): WorkflowStep[] {
       n: 3,
       key: 'surveys',
       title: 'Surveys & capture',
-      what: 'Start a survey so every photo belongs to a trip.',
+      what: 'Start a survey. Photos you upload are checked by the model and the result opens as a pop-up.',
       done: surveys > 0,
     },
     {
       n: 4,
-      key: 'detection',
-      title: 'Pothole detection',
-      what: 'Upload a photo and read what the model reports.',
-      done: processed,
-    },
-    {
-      n: 5,
       key: 'defects',
       title: 'Defect review',
       what: 'Confirm or reject each candidate before repair.',
@@ -128,8 +120,17 @@ const roleText = (b: Blocker, role?: string) =>
  * Priority alerts. Banners stay on screen while the problem exists. The most urgent
  * error also opens once per browser session as a pop-up so it cannot be missed.
  */
-export function PriorityAlerts({ data, role }: { data: DashboardData | null; role?: string }) {
-  const list = blockers(data);
+export function PriorityAlerts({
+  data,
+  role,
+  section,
+}: {
+  data: DashboardData | null;
+  role?: string;
+  section?: string;
+}) {
+  // Report an issue starts a survey by itself, so a missing survey is not a problem there.
+  const list = blockers(data).filter((b) => !(b.id === 'no-survey' && section === 'report-issue'));
   const top = list.find((b) => b.severity === 'error');
   const [popup, setPopup] = useState<Blocker | null>(null);
   const topId = top?.id;
@@ -214,35 +215,28 @@ export function StepNav({
   pending: number;
   onNavigate: () => void;
 }) {
-  const doneCount = steps.filter((s) => s.done).length;
   const next = steps.find((s) => !s.done)?.n;
   return (
     <div className="step-nav">
       <div className="nav-group-head">
         <span>Setup guide</span>
-        <b>
-          {doneCount}/{steps.length} done
-        </b>
-      </div>
-      <div className="step-progress" aria-hidden>
-        <span style={{ width: `${(doneCount / steps.length) * 100}%` }} />
       </div>
       {steps.map((step) => (
         <Link
           key={step.key}
           href={`/${step.key}`}
           title={step.what}
-          className={`nav-item step-item ${section === step.key ? 'active' : ''} ${step.done ? 'is-done' : ''}`}
+          className={`nav-item step-item ${section === step.key ? 'active' : ''} ${step.n === next ? 'is-next' : ''}`}
           onClick={onNavigate}
         >
           <span className="step-badge" aria-hidden>
-            {step.done ? <Check size={13} strokeWidth={3} /> : step.n}
+            {step.n}
           </span>
           <span>{step.title}</span>
           {step.key === 'defects' && pending > 0 ? (
             <span className="nav-count">{pending}</span>
           ) : step.n === next ? (
-            <span className="step-next">Next</span>
+            <span className="sr-only">Next step to do</span>
           ) : null}
         </Link>
       ))}

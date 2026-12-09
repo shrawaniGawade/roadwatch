@@ -47,7 +47,6 @@ import {
   Radio,
   RefreshCw,
   Route,
-  ScanLine,
   Search,
   Settings2,
   ShieldCheck,
@@ -63,7 +62,7 @@ import {
 import { api, ApiError, download, write } from '@/lib/api';
 import RoadMap from './road-map';
 import Analytics from './analytics';
-import DetectionWorkspace from './detection';
+import DetectionPopup from './detection-popup';
 import ReportIssue from './report-issue';
 import { PriorityAlerts, StepNav, workflowSteps } from './workflow';
 import { Badge, Empty, ErrorMessage, Submit, Field, Dialog } from './ui';
@@ -96,7 +95,6 @@ type Modal = 'report' | 'device' | 'survey' | 'import' | 'work-order' | null;
 type Notice = { text: string; kind: 'success' | 'error' };
 const labels: Record<string, string> = {
   overview: 'Dashboard',
-  detection: 'Pothole detection',
   defects: 'Defect review',
   roads: 'Road network',
   fleet: 'Fleet & devices',
@@ -619,7 +617,7 @@ export default function RoadWatch({ section }: { section: string }) {
               )}
             </div>
           </div>
-          <PriorityAlerts data={data} role={user?.role} />
+          <PriorityAlerts data={data} role={user?.role} section={section} />
           {data?.isDemo && (
             <div className="demo-banner">
               <Layers size={15} />
@@ -652,13 +650,6 @@ export default function RoadWatch({ section }: { section: string }) {
                   selected={selected}
                   onSelect={select}
                   onReview={() => router.push(`/defects?id=${selected?.id ?? ''}`)}
-                />
-              )}
-              {section === 'detection' && (
-                <DetectionWorkspace
-                  data={data}
-                  notify={notify}
-                  onUploadComplete={() => changed('Detection page refreshed.')}
                 />
               )}
               {section === 'defects' && (
@@ -1728,6 +1719,7 @@ function Surveys({
   const [jobsError, setJobsError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [resultJobId, setResultJobId] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [shot, setShot] = useState<File | null>(null);
@@ -1902,7 +1894,8 @@ function Surveys({
     setBusy(true);
     setError('');
     try {
-      await api('/uploads', { method: 'POST', body: form });
+      const uploaded = await api<{ jobId?: string }>('/uploads', { method: 'POST', body: form });
+      if (uploaded?.jobId) setResultJobId(uploaded.jobId);
       setShot(null);
       setShotUrl('');
       setCaptureCoords(null);
@@ -2226,6 +2219,7 @@ function Surveys({
           </Empty>
         )}
       </section>
+      {resultJobId && <DetectionPopup jobId={resultJobId} onClose={() => setResultJobId('')} />}
       {inspecting && jobs.find((job) => job.id === inspecting) && (
         <JobObservations
           job={jobs.find((job) => job.id === inspecting)!}

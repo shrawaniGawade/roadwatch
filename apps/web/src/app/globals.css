@@ -3425,32 +3425,14 @@ input[type='file']::file-selector-button {
   text-transform: uppercase;
   color: #93a0b3;
 }
-.nav-group-head b {
-  font-weight: 700;
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--teal);
-}
 .step-nav {
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
-.step-progress {
-  height: 4px;
-  margin: 0 13px 6px;
-  border-radius: 4px;
-  background: #e8eef5;
-  overflow: hidden;
-}
-.step-progress span {
-  display: block;
-  height: 100%;
-  background: var(--teal);
-  transition: width 0.25s;
-}
 .step-item {
-  padding: 8px 13px;
+  padding: 8px 10px 8px 13px;
+  gap: 9px;
 }
 .step-badge {
   display: grid;
@@ -3465,14 +3447,14 @@ input[type='file']::file-selector-button {
   font-weight: 800;
   color: #7a8aa1;
 }
+.step-item.is-next .step-badge {
+  border-color: var(--orange);
+  color: var(--orange);
+  background: #fff1e6;
+}
 .step-item.active .step-badge {
   border-color: var(--blue);
   background: var(--blue);
-  color: #fff;
-}
-.step-item.is-done .step-badge {
-  border-color: var(--teal);
-  background: var(--teal);
   color: #fff;
 }
 .step-next {
