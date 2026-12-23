@@ -6,10 +6,9 @@ The validation record distinguishes locally exercised paths from external depend
 
 ## Local development
 
-Use Node.js 24, Python 3.12, `uv`, PostgreSQL 14+ and npm. On this workstation
-PostgreSQL runs in `.local/postgres` on loopback port 55432; it has a separate data
-directory and does not modify a system PostgreSQL cluster. The local cluster uses
-trust authentication and must never be exposed to a network.
+Use Node.js 24, Python 3.12, `uv`, MongoDB 7+ and npm. On this workstation
+MongoDB runs in `.local/mongo` on loopback port 27017 as a single-node replica set (`rs0`); it has a separate data
+directory and must never be exposed to a network.
 
 ```sh
 npm run setup
@@ -48,16 +47,11 @@ public map configuration or the rewrite origin.
 Do not set trust-proxy broadly; explicitly configure your ingress and client-address
 handling before applying fleet-wide rate limits behind multiple proxies.
 
-`POSTGIS_REQUIRED=true` prevents silent spatial fallback in production. The API
-initializes spatial columns, indexes and geometry triggers when PostGIS is present.
-Use a migration account for initial schema setup and a reduced-privilege application
-role once your deployment separates schema changes from process startup. The supplied
-Compose database account is for a controlled single-host deployment; it is not a
-complete managed-database IAM configuration.
-
-Docker and PostGIS were not available on the implementation workstation. The local
-application uses explicit `local_approximation` spatial mode. CI is configured with
-PostGIS, but a checked-in CI file does not mean its remote job has run.
+`SPATIAL_REQUIRED=true` prevents silent spatial fallback in production. The API
+initializes MongoDB `2dsphere` geospatial indexes on roads, segments and defects.
+`MONGODB_REQUIRE_TRANSACTIONS=true` enforces replica-set multi-document ACID transactions. The supplied
+Compose database configuration is for a controlled single-host deployment; it is not a
+complete managed-database IAM/TLS configuration.
 
 ## Evidence storage
 
@@ -116,7 +110,7 @@ constraints before selecting a cloud provider.
 
 ## Reliability and monitoring
 
-Uploads are acknowledged after private-object write and PostgreSQL media/job commit.
+Uploads are acknowledged after private-object write and MongoDB media/job commit.
 An idempotency key binds bytes and metadata. Worker leases survive API restarts and
 use bounded retries. This is at-least-once job execution with transactionally
 idempotent result commits; it is not a promise of exactly-once delivery over a network.
@@ -124,10 +118,10 @@ Failed jobs are retained, inspectable and retryable. A malformed or unavailable 
 does not remove evidence. Infrastructure operators must monitor orphaned object
 growth after process/power failures between object write and transaction commit.
 
-The SQL outbox and internal inbox persist workflow events and overdue-order alerts.
+The outbox and internal inbox persist workflow events and overdue-order alerts.
 They do not send email, SMS or external webhooks. Install a delivery adapter only
 after destinations, retries and consent are explicitly configured. RabbitMQ and
-Temporal from the architectural options are not runtime dependencies: PostgreSQL
+Temporal from the architectural options are not runtime dependencies: MongoDB
 leases and transactions provide the current durable queue/workflow state.
 
 Probe `/v1/health` for API liveness and `/v1/ready` for database/spatial/model status.
@@ -142,11 +136,11 @@ before setting an operational SLO. Do not log cookies, device tokens or camera U
 
 Run `node scripts/backup.mjs` with writes stopped for a coordinated database/evidence
 snapshot. Protect the destination: exports contain private evidence and password
-hashes. The helper uses pg_dump custom format and stores local evidence hashes.
+hashes. The helper uses `mongodump --archive --gzip` and stores local evidence hashes.
 For S3, maintain a separate versioned object backup. A database dump alone is not a
 full recovery plan.
 
-Restore into a separate empty database with `pg_restore --no-owner`, attach a separate
+Restore into a separate empty database with `mongorestore --archive=database.archive --gzip`, attach a separate
 evidence copy, compare manifest hashes against media records, then run authentication,
 map, private-evidence and maintenance smoke tests. Only cut over after verification.
 Use point-in-time recovery and off-host encrypted backups for actual operations.

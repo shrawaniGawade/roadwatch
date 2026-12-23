@@ -1,6 +1,6 @@
 import { ConflictException, Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
-import { Database } from './database';
+import { Database, sessionOptions } from './database';
 import { hashPassword } from './credentials';
 import { Principal, requireRole } from './security';
 import { audit, identifier, missing, parse, uuid } from './utils';
@@ -31,12 +31,26 @@ export class UsersService {
   constructor(@Inject(Database) readonly db: Database) {}
   async list(actor: Principal) {
     requireRole(actor, 'admin');
-    return (
-      await this.db.query(
-        'SELECT id,tenant_id,name,email,role,active,created_at FROM users WHERE tenant_id=$1 ORDER BY name',
-        [actor.tenantId],
+    const rows = await this.db
+      .collection('users')
+      .find(
+        { tenant_id: actor.tenantId },
+        {
+          projection: {
+            _id: 0,
+            id: 1,
+            tenant_id: 1,
+            name: 1,
+            email: 1,
+            role: 1,
+            active: 1,
+            created_at: 1,
+          },
+        },
       )
-    ).rows.map(userView);
+      .sort({ name: 1 })
+      .toArray();
+    return rows.map(userView);
   }
   async create(actor: Principal, body: unknown) {
     requireRole(actor, 'admin');
@@ -44,12 +58,17 @@ export class UsersService {
       hash = await hashPassword(input.password);
     return this.db.tx(async (c) => {
       const id = uuid();
-      const row = (
-        await c.query(
-          'INSERT INTO users(id,tenant_id,email,name,role,password_hash) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,tenant_id,name,email,role,active,created_at',
-          [id, actor.tenantId, input.email, input.name, input.role, hash],
-        )
-      ).rows[0];
+      const row = {
+        id,
+        tenant_id: actor.tenantId,
+        email: input.email,
+        name: input.name,
+        role: input.role,
+        password_hash: hash,
+        active: true,
+        created_at: new Date(),
+      };
+      await c.collection('users').insertOne({ ...row }, sessionOptions(c));
       await audit(c, actor, 'user.created', 'user', id, { role: input.role });
       return userView(row);
     });
@@ -71,14 +90,14 @@ export class UsersService {
       ),
       hash = input.password ? await hashPassword(input.password) : undefined;
     return this.db.tx(async (c) => {
+      const opts = sessionOptions(c);
       // Serialize all role changes in a tenant so two concurrent demotions cannot remove both administrators.
-      await c.query('SELECT id FROM tenants WHERE id=$1 FOR UPDATE', [actor.tenantId]);
-      const old = (
-        await c.query('SELECT * FROM users WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [
-          actor.tenantId,
-          id,
-        ])
-      ).rows[0];
+      await c
+        .collection('tenants')
+        .updateOne({ id: actor.tenantId }, { $set: { _role_lock_at: new Date() } }, opts);
+      const old = await c
+        .collection('users')
+        .findOne({ tenant_id: actor.tenantId, id }, { ...opts, projection: { _id: 0 } });
       if (!old) missing('User');
       const next = {
         ...old,
@@ -88,23 +107,28 @@ export class UsersService {
         password_hash: hash ?? old.password_hash,
       };
       if (old.role === 'admin' && old.active && (!next.active || next.role !== 'admin')) {
-        const count = (
-          await c.query(
-            "SELECT count(*)::int AS n FROM users WHERE tenant_id=$1 AND role='admin' AND active=true",
-            [actor.tenantId],
-          )
-        ).rows[0].n;
+        const count = await c
+          .collection('users')
+          .countDocuments({ tenant_id: actor.tenantId, role: 'admin', active: true }, opts);
         if (count <= 1)
           throw new ConflictException(
             'The last active administrator cannot be demoted or deactivated.',
           );
       }
-      await c.query(
-        'UPDATE users SET name=$3,role=$4,active=$5,password_hash=$6 WHERE tenant_id=$1 AND id=$2',
-        [actor.tenantId, id, next.name, next.role, next.active, next.password_hash],
+      await c.collection('users').updateOne(
+        { tenant_id: actor.tenantId, id },
+        {
+          $set: {
+            name: next.name,
+            role: next.role,
+            active: next.active,
+            password_hash: next.password_hash,
+          },
+        },
+        opts,
       );
       if (hash || input.role !== undefined || input.active !== undefined)
-        await c.query('DELETE FROM sessions WHERE user_id=$1', [id]);
+        await c.collection('sessions').deleteMany({ user_id: id }, opts);
       await audit(c, actor, 'user.updated', 'user', id, {
         fields: Object.keys(input).filter((k) => k !== 'password'),
         passwordChanged: !!hash,

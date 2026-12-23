@@ -1,32 +1,35 @@
 import { spawn } from 'node:child_process';
-import { mkdir, writeFile, readdir, readFile, copyFile } from 'node:fs/promises';
+import { mkdir, writeFile, readdir, readFile, copyFile, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+
 if (existsSync('.env')) process.loadEnvFile('.env');
-if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
+const uri = process.env.MONGODB_URI || process.env.DATABASE_URL;
+if (!uri) throw new Error('DATABASE_URL (or MONGODB_URI) is required');
+
 const target = resolve(
   process.argv[2] || `.local/backups/${new Date().toISOString().replace(/[:.]/g, '-')}`,
 );
 await mkdir(target, { recursive: true, mode: 0o700 });
-// Connection details stay in the child environment and are not printed/placed in argv.
-const url = new URL(process.env.DATABASE_URL);
-const env = {
-  ...process.env,
-  PGHOST: url.hostname,
-  PGPORT: url.port || '5432',
-  PGUSER: decodeURIComponent(url.username),
-  PGPASSWORD: decodeURIComponent(url.password),
-  PGDATABASE: url.pathname.slice(1),
-};
-const dump = spawn('pg_dump', ['--format=custom', '--file', resolve(target, 'database.dump')], {
-  env,
-  stdio: ['ignore', 'inherit', 'inherit'],
-});
-await new Promise((done, fail) => {
-  dump.on('exit', (code) => (code === 0 ? done(undefined) : fail(new Error('pg_dump failed'))));
-  dump.on('error', fail);
-});
+
+// Connection details stay in a 0600 config file outside argv and are removed after dump.
+const configPath = resolve(target, '.mongodump.conf');
+await writeFile(configPath, `uri: ${JSON.stringify(uri)}\n`, { mode: 0o600 });
+try {
+  const dump = spawn(
+    'mongodump',
+    ['--config', configPath, `--archive=${resolve(target, 'database.archive')}`, '--gzip'],
+    { stdio: ['ignore', 'inherit', 'inherit'] },
+  );
+  await new Promise((done, fail) => {
+    dump.on('exit', (code) => (code === 0 ? done(undefined) : fail(new Error('mongodump failed'))));
+    dump.on('error', fail);
+  });
+} finally {
+  await unlink(configPath).catch(() => undefined);
+}
+
 const files = [];
 if ((process.env.STORAGE_DRIVER || 'local') === 'local') {
   const source = resolve(process.env.STORAGE_DIR || '.local/media');

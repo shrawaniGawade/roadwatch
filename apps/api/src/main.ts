@@ -5,6 +5,7 @@ import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { json, urlencoded, Response } from 'express';
 import { AppModule } from './app.module';
+import { isDuplicateKeyError } from './database';
 
 @Catch()
 class ApiExceptionFilter implements ExceptionFilter {
@@ -16,16 +17,10 @@ class ApiExceptionFilter implements ExceptionFilter {
       res.status(exception.getStatus()).json(typeof body === 'string' ? { message: body } : body);
       return;
     }
-    if (exception?.code === '23505') {
+    if (isDuplicateKeyError(exception)) {
       res
         .status(409)
         .json({ message: 'A record with this identity already exists.', code: 'duplicate_record' });
-      return;
-    }
-    if (exception?.code === '23503') {
-      res
-        .status(400)
-        .json({ message: 'A referenced record is unavailable.', code: 'invalid_reference' });
       return;
     }
     console.error('Unhandled API error:', exception?.message || 'Unknown error');

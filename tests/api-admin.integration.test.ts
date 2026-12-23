@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Pool } from 'pg';
+import { MongoClient } from 'mongodb';
 import { createEvidenceStore } from '@roadwatch/storage';
 
 const require = createRequire(import.meta.url);
@@ -11,8 +11,17 @@ const { hashPassword } = require('../apps/api/dist/credentials.js');
 const base = process.env.API_URL || 'http://127.0.0.1:3001';
 const proxy = process.env.WEB_URL || 'http://localhost:3000';
 const origin = process.env.APP_ORIGIN || 'http://localhost:3000';
-const connection = process.env.API_TEST_DATABASE_URL || process.env.DATABASE_URL;
-const db = new Pool({ connectionString: connection });
+const connection = process.env.API_TEST_DATABASE_URL || process.env.MONGODB_URI || process.env.DATABASE_URL;
+function resolveDbName(uri: string) {
+  let dbName = process.env.MONGODB_DB || 'roadwatch';
+  try {
+    const pathname = new URL(uri).pathname.replace(/^\/+/, '');
+    if (pathname) dbName = decodeURIComponent(pathname);
+  } catch {}
+  return dbName;
+}
+const client = new MongoClient(connection || 'mongodb://127.0.0.1:27017/roadwatch');
+const db = client.db(resolveDbName(connection || 'mongodb://127.0.0.1:27017/roadwatch'));
 const tenantId = randomUUID(),
   adminId = randomUUID(),
   marker = `admin-integration-${randomUUID().slice(0, 8)}`;
@@ -73,7 +82,7 @@ async function user(role: string) {
 }
 
 before(async () => {
-  assert.ok(connection, 'An explicit integration PostgreSQL connection is required.');
+  assert.ok(connection, 'An explicit integration MongoDB connection is required.');
   assert.notEqual(
     process.env.NODE_ENV,
     'production',
@@ -85,33 +94,36 @@ before(async () => {
   );
   const hostname = new URL(connection!).hostname;
   assert.ok(
-    ['localhost', '127.0.0.1', '[::1]', 'postgres'].includes(hostname) ||
+    ['localhost', '127.0.0.1', '[::1]', 'database', 'mongo', 'mongodb'].includes(hostname) ||
       process.env.RUN_API_INTEGRATION_TESTS === 'true',
     'Non-local databases require explicit integration authorization.',
   );
   assert.ok((await fetch(base + '/v1/health')).ok, 'Start the API before integration testing.');
-  await db.query('INSERT INTO tenants(id,name,settings) VALUES($1,$2,$3)', [
-    tenantId,
-    marker,
-    JSON.stringify({
+  await client.connect();
+  await db.collection('tenants').insertOne({
+    id: tenantId,
+    name: marker,
+    is_demo: false,
+    settings: {
       organizationName: marker,
       defaultRegion: 'Integration region',
       retentionDays: 30,
       version: 1,
-    }),
-  ]);
+    },
+    version: 1,
+    created_at: new Date(),
+  });
   initialized = true;
-  await db.query(
-    'INSERT INTO users(id,tenant_id,email,name,password_hash,role) VALUES($1,$2,$3,$4,$5,$6)',
-    [
-      adminId,
-      tenantId,
-      adminEmail,
-      'Isolated integration administrator',
-      await hashPassword(adminPassword),
-      'admin',
-    ],
-  );
+  await db.collection('users').insertOne({
+    id: adminId,
+    tenant_id: tenantId,
+    email: adminEmail,
+    name: 'Isolated integration administrator',
+    password_hash: await hashPassword(adminPassword),
+    role: 'admin',
+    active: true,
+    created_at: new Date(),
+  });
   await login(adminEmail, adminPassword, 'admin');
   const viewer = await user('viewer');
   await login(viewer.email, viewer.password, 'viewer');
@@ -142,43 +154,46 @@ before(async () => {
 after(async () => {
   if (initialized) {
     const keys = (
-      await db.query('SELECT storage_key FROM media WHERE tenant_id=$1', [tenantId])
-    ).rows.map((r) => r.storage_key);
-    const client = await db.connect();
-    try {
-      await client.query('BEGIN');
-      // Fence automation publication before deleting this isolated tenant's notifications/events.
-      await client.query('SELECT id FROM outbox WHERE tenant_id=$1 FOR UPDATE', [tenantId]);
-      if ((await client.query("SELECT to_regclass('public.notifications') AS t")).rows[0].t)
-        await client.query('DELETE FROM notifications WHERE tenant_id=$1', [tenantId]);
-      for (const table of [
-        'evidence',
-        'work_order_defects',
-        'upload_requests',
-        'jobs',
-        'media',
-        'defects',
-        'surveys',
-        'calibrations',
-        'devices',
-        'segments',
-        'roads',
-        'audit',
-        'outbox',
-        'users',
-      ])
-        await client.query(`DELETE FROM ${table} WHERE tenant_id=$1`, [tenantId]);
-      await client.query('DELETE FROM tenants WHERE id=$1', [tenantId]);
-      await client.query('DELETE FROM login_limits WHERE key=ANY($1::text[])', [
-        emails.map((email) => `email:${createHash('sha256').update(email).digest('hex')}`),
-      ]);
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
+      await db
+        .collection('media')
+        .find({ tenant_id: tenantId }, { projection: { _id: 0, storage_key: 1 } })
+        .toArray()
+    ).map((r) => r.storage_key);
+    const userIds = (
+      await db
+        .collection('users')
+        .find({ tenant_id: tenantId }, { projection: { _id: 0, id: 1 } })
+        .toArray()
+    ).map((r) => r.id);
+    if (userIds.length) {
+      await db.collection('sessions').deleteMany({ user_id: { $in: userIds } });
     }
+    await db.collection('notifications').deleteMany({ tenant_id: tenantId });
+    for (const table of [
+      'evidence',
+      'work_order_defects',
+      'work_orders',
+      'upload_requests',
+      'jobs',
+      'media',
+      'defects',
+      'surveys',
+      'calibrations',
+      'devices',
+      'segments',
+      'roads',
+      'audit',
+      'outbox',
+      'users',
+    ]) {
+      await db.collection(table).deleteMany({ tenant_id: tenantId });
+    }
+    await db.collection('tenants').deleteMany({ id: tenantId });
+    await db.collection('login_limits').deleteMany({
+      key: {
+        $in: emails.map((email) => `email:${createHash('sha256').update(email).digest('hex')}`),
+      },
+    });
     const store = createEvidenceStore();
     try {
       for (const key of keys) await store.remove(key);
@@ -186,7 +201,7 @@ after(async () => {
       await store.close?.();
     }
   }
-  await db.end();
+  await client.close();
 });
 
 test('administrator creates users; password and role changes revoke existing sessions', async () => {
@@ -216,7 +231,7 @@ test('administrator creates users; password and role changes revoke existing ses
   await login(member.email, nextPassword, 'member');
   const accountKey = `email:${createHash('sha256').update(member.email).digest('hex')}`;
   assert.equal(
-    (await db.query('SELECT key FROM login_limits WHERE key=$1', [accountKey])).rowCount,
+    await db.collection('login_limits').countDocuments({ key: accountKey }),
     0,
     'Successful login clears only the account failure limit.',
   );
@@ -316,14 +331,11 @@ test('rotating and revoking a device immediately invalidates previous bearer cre
     reason: 'Integration verifies compromised credential revocation',
   });
   assert.equal((await heartbeat(rotated.token)).status, 401);
-  const persisted = (
-    await db.query('SELECT token_hash,data FROM devices WHERE tenant_id=$1 AND id=$2', [
-      tenantId,
-      id,
-    ])
-  ).rows[0];
-  assert.equal(persisted.token_hash, null);
-  assert.equal(persisted.data.credentialStatus, 'revoked');
+  const persisted = await db
+    .collection('devices')
+    .findOne({ tenant_id: tenantId, id }, { projection: { _id: 0, token_hash: 1, data: 1 } });
+  assert.equal(persisted?.token_hash, null);
+  assert.equal(persisted?.data.credentialStatus, 'revoked');
 });
 
 test('priority policy defaults recalculate persisted open assessments without hiding assumptions', async () => {
@@ -357,8 +369,10 @@ test('priority policy defaults recalculate persisted open assessments without hi
   );
   assert.equal(recalculated.depth.status, 'estimated');
   const persisted = (
-    await db.query('SELECT data FROM defects WHERE tenant_id=$1 AND id=$2', [tenantId, defect.id])
-  ).rows[0].data;
+    await db
+      .collection('defects')
+      .findOne({ tenant_id: tenantId, id: defect.id }, { projection: { _id: 0, data: 1 } })
+  )?.data;
   assert.equal(persisted.assessment.score, recalculated.assessment.score);
   assert.equal(
     (
@@ -413,21 +427,19 @@ test('terminal inference failures preserve evidence and emit one committed audit
   const replay = await request('/uploads', 'admin', 'POST', form(), { 'Idempotency-Key': key });
   assert.equal(((await replay.json()) as any).jobId, receipt.jobId);
   assert.equal(
-    (
-      await db.query(
-        "SELECT count(*)::int AS n FROM audit WHERE tenant_id=$1 AND entity_id=$2 AND action='job.failed'",
-        [tenantId, receipt.jobId],
-      )
-    ).rows[0].n,
+    await db
+      .collection('audit')
+      .countDocuments({ tenant_id: tenantId, entity_id: receipt.jobId, action: 'job.failed' }),
     1,
   );
   assert.equal(
-    (
-      await db.query(
-        "SELECT count(*)::int AS n FROM outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='job.failed'",
-        [tenantId, receipt.jobId],
-      )
-    ).rows[0].n,
+    await db
+      .collection('outbox')
+      .countDocuments({
+        tenant_id: tenantId,
+        aggregate_id: receipt.jobId,
+        event_type: 'job.failed',
+      }),
     1,
   );
 });
@@ -494,14 +506,14 @@ test('more than 10 MiB survives the Next.js proxy; the API still enforces its 32
   assert.ok(upload.ok, `Next proxy upload ${upload.status}: ${uploadText.slice(0, 500)}`);
   const receipt = JSON.parse(uploadText);
   assert.equal(receipt.sha256, checksum);
-  const stored = (
-    await db.query('SELECT size_bytes,sha256 FROM media WHERE tenant_id=$1 AND id=$2', [
-      tenantId,
-      receipt.mediaId,
-    ])
-  ).rows[0];
-  assert.equal(Number(stored.size_bytes), bytes.length);
-  assert.equal(stored.sha256, checksum);
+  const stored = await db
+    .collection('media')
+    .findOne(
+      { tenant_id: tenantId, id: receipt.mediaId },
+      { projection: { _id: 0, size_bytes: 1, sha256: 1 } },
+    );
+  assert.equal(Number(stored?.size_bytes), bytes.length);
+  assert.equal(stored?.sha256, checksum);
   const repeated = await request('/uploads', 'admin', 'POST', form(bytes), uploadHeaders, true);
   assert.ok(repeated.ok);
   assert.equal(

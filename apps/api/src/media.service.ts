@@ -14,14 +14,13 @@ import {
   defectTypes,
   haversineM,
   measurementSchema,
-  nearestPointOnRoad,
   unknownMeasurement,
 } from '@roadwatch/domain';
-import { Database } from './database';
+import { Database, isDuplicateKeyError, sessionOptions } from './database';
 import { AssetsService } from './assets.service';
 import { Principal, requireRole } from './security';
 import { digest } from './credentials';
-import { audit, identifier, now, parse, uuid } from './utils';
+import { audit, conflict, identifier, now, parse, uuid } from './utils';
 import { assessmentFor } from './findings.service';
 
 const optionalNumber = z.preprocess(
@@ -173,40 +172,35 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       storageKey = `${actor.tenantId}/${id}`;
     await this.evidenceStore.put(storageKey, file.buffer);
     let retained = false;
+    const duplicateReceipt = async (previous: any, opts: { session?: any }) => {
+      if (previous.request_hash !== requestHash)
+        throw new ConflictException(
+          'Idempotency key was already used for different media or metadata.',
+        );
+      const job = await (opts.session ? this.db.collection('jobs') : this.db.collection('jobs'))
+        .findOne({ tenant_id: actor.tenantId, id: previous.job_id }, { ...opts, projection: { _id: 0 } });
+      return {
+        mediaId: previous.media_id,
+        jobId: job!.id,
+        sha256,
+        job: publicJob(job),
+        duplicate: true,
+      };
+    };
     try {
-      return await this.db
+      const receipt = await this.db
         .tx(async (c) => {
-          await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-            `${actor.tenantId}:${idempotencyKey}`,
-          ]);
+          const opts = sessionOptions(c);
           const survey = await this.assets.get(actor, 'surveys', metadata.surveyId, c, true);
           if (actor.deviceId && survey.deviceId !== actor.deviceId)
             throw new ForbiddenException('Device cannot upload to another device survey.');
-          const previous = (
-            await c.query(
-              'SELECT * FROM upload_requests WHERE tenant_id=$1 AND idempotency_key=$2',
-              [actor.tenantId, idempotencyKey],
-            )
-          ).rows[0];
-          if (previous) {
-            if (previous.request_hash !== requestHash)
-              throw new ConflictException(
-                'Idempotency key was already used for different media or metadata.',
-              );
-            const job = (
-              await c.query('SELECT * FROM jobs WHERE tenant_id=$1 AND id=$2', [
-                actor.tenantId,
-                previous.job_id,
-              ])
-            ).rows[0];
-            return {
-              mediaId: previous.media_id,
-              jobId: job.id,
-              sha256,
-              job: publicJob(job),
-              duplicate: true,
-            };
-          }
+          const previous = await c
+            .collection('upload_requests')
+            .findOne(
+              { tenant_id: actor.tenantId, idempotency_key: idempotencyKey },
+              { ...opts, projection: { _id: 0 } },
+            );
+          if (previous) return duplicateReceipt(previous, opts);
           if (survey.status !== 'active')
             throw new ConflictException(
               'Create or select an active survey before uploading media.',
@@ -223,29 +217,51 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           }
           const filename =
             file.originalname.replace(/[\\/\u0000-\u001f\u007f]/g, '_').slice(0, 200) || 'evidence';
-          await c.query(
-            'INSERT INTO media(id,tenant_id,survey_id,filename,mime_type,storage_key,sha256,size_bytes,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-            [
+          const nowDate = new Date();
+          await c.collection('media').insertOne(
+            {
               id,
-              actor.tenantId,
-              survey.id,
+              tenant_id: actor.tenantId,
+              survey_id: survey.id,
               filename,
-              mime,
-              storageKey,
+              mime_type: mime,
+              storage_key: storageKey,
               sha256,
-              file.buffer.length,
-              JSON.stringify(metadata),
-            ],
+              size_bytes: file.buffer.length,
+              metadata,
+              created_at: nowDate,
+            },
+            opts,
           );
-          const job = (
-            await c.query(
-              'INSERT INTO jobs(id,tenant_id,survey_id,media_id) VALUES($1,$2,$3,$4) RETURNING *',
-              [jobId, actor.tenantId, survey.id, id],
-            )
-          ).rows[0];
-          await c.query(
-            'INSERT INTO upload_requests(tenant_id,idempotency_key,sha256,request_hash,survey_id,media_id,job_id) VALUES($1,$2,$3,$4,$5,$6,$7)',
-            [actor.tenantId, idempotencyKey, sha256, requestHash, survey.id, id, jobId],
+          const job = {
+            id: jobId,
+            tenant_id: actor.tenantId,
+            survey_id: survey.id,
+            media_id: id,
+            status: 'queued',
+            attempts: 0,
+            retry_limit: 3,
+            error: null,
+            pipeline_version: 'roadwatch-v1',
+            available_at: nowDate,
+            lease_until: null,
+            lease_token: null,
+            created_at: nowDate,
+            updated_at: nowDate,
+            result: null,
+          };
+          await c.collection('jobs').insertOne({ ...job }, opts);
+          await c.collection('upload_requests').insertOne(
+            {
+              tenant_id: actor.tenantId,
+              idempotency_key: idempotencyKey,
+              sha256,
+              request_hash: requestHash,
+              survey_id: survey.id,
+              media_id: id,
+              job_id: jobId,
+            },
+            opts,
           );
           await audit(c, actor, 'media.uploaded', 'media', id, {
             sha256,
@@ -256,40 +272,69 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           // Retention is set only after the transaction promise commits below.
           return { mediaId: id, jobId, sha256, job: publicJob(job), duplicate: false };
         })
-        .then((receipt) => {
-          retained = !receipt.duplicate;
-          return receipt;
+        .catch(async (error) => {
+          if (!isDuplicateKeyError(error)) throw error;
+          if (!this.db.transactionsSupported) {
+            await this.db
+              .collection('jobs')
+              .deleteOne({ tenant_id: actor.tenantId, id: jobId })
+              .catch(() => undefined);
+            await this.db
+              .collection('media')
+              .deleteOne({ tenant_id: actor.tenantId, id })
+              .catch(() => undefined);
+          }
+          const previous = await this.db
+            .collection('upload_requests')
+            .findOne(
+              { tenant_id: actor.tenantId, idempotency_key: idempotencyKey },
+              { projection: { _id: 0 } },
+            );
+          if (!previous) throw error;
+          return duplicateReceipt(previous, {});
         });
+      retained = !receipt.duplicate;
+      return receipt;
     } finally {
       if (!retained) await this.evidenceStore.remove(storageKey).catch(() => undefined);
     }
   }
   async jobs(actor: Principal) {
-    return (
-      await this.db.query(
-        'SELECT * FROM jobs WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 500',
-        [actor.tenantId],
-      )
-    ).rows.map(publicJob);
+    const rows = await this.db
+      .collection('jobs')
+      .find({ tenant_id: actor.tenantId }, { projection: { _id: 0 } })
+      .sort({ created_at: -1 })
+      .limit(500)
+      .toArray();
+    return rows.map(publicJob);
   }
   async retry(actor: Principal, id: string) {
     requireRole(actor, 'admin', 'planner');
     identifier(id);
     return this.db.tx(async (c) => {
-      const row = (
-        await c.query('SELECT * FROM jobs WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [
-          actor.tenantId,
-          id,
-        ])
-      ).rows[0];
+      const opts = sessionOptions(c);
+      const row = await c
+        .collection('jobs')
+        .findOne({ tenant_id: actor.tenantId, id }, { ...opts, projection: { _id: 0 } });
       if (!row) throw new BadRequestException('Job was not found.');
       if (row.status !== 'failed') throw new ConflictException('Only failed jobs may be retried.');
-      const job = (
-        await c.query(
-          "UPDATE jobs SET status='queued',error=NULL,retry_limit=attempts+3,available_at=now(),lease_until=NULL,lease_token=NULL,updated_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *",
-          [actor.tenantId, id],
-        )
-      ).rows[0];
+      const nowDate = new Date();
+      const job = await c.collection('jobs').findOneAndUpdate(
+        { tenant_id: actor.tenantId, id, status: 'failed' },
+        {
+          $set: {
+            status: 'queued',
+            error: null,
+            retry_limit: row.attempts + 3,
+            available_at: nowDate,
+            lease_until: null,
+            lease_token: null,
+            updated_at: nowDate,
+          },
+        },
+        { ...opts, returnDocument: 'after', projection: { _id: 0 } },
+      );
+      if (!job) throw new ConflictException('Only failed jobs may be retried.');
       await audit(c, actor, 'job.retry_requested', 'job', id, { previousError: row.error });
       return publicJob(job);
     });
@@ -310,12 +355,10 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       body,
     );
     return this.db.tx(async (c) => {
-      const job = (
-        await c.query('SELECT * FROM jobs WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [
-          actor.tenantId,
-          id,
-        ])
-      ).rows[0];
+      const opts = sessionOptions(c);
+      const job = await c
+        .collection('jobs')
+        .findOne({ tenant_id: actor.tenantId, id }, { ...opts, projection: { _id: 0 } });
       if (!job) throw new BadRequestException('Processing job was not found.');
       if (job.status !== 'completed' || !job.result?.detections)
         throw new ConflictException('Only completed inference observations can be located.');
@@ -323,7 +366,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         detection = parsed.detections[index];
       if (!detection)
         throw new BadRequestException('Observation index is outside the retained result.');
-      const mapping = job.result.observationDefectIds || {};
+      const mapping = { ...(job.result.observationDefectIds || {}) };
       if (mapping[String(index)])
         return this.assets.get(actor, 'defects', mapping[String(index)], c);
       const road = await this.assets.get(actor, 'roads', input.roadId, c),
@@ -332,12 +375,13 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         )[0];
       if (!match)
         throw new BadRequestException('Place the observation within 100 m of the selected road.');
-      const media = (
-        await c.query('SELECT * FROM media WHERE tenant_id=$1 AND id=$2', [
-          actor.tenantId,
-          job.media_id,
-        ])
-      ).rows[0];
+      const media = await c
+        .collection('media')
+        .findOne(
+          { tenant_id: actor.tenantId, id: job.media_id },
+          { ...opts, projection: { _id: 0 } },
+        );
+      if (!media) throw new BadRequestException('Evidence was not found.');
       const segments = (await this.assets.list(actor, 'segments', c)).filter(
           (s) => s.roadId === road.id,
         ),
@@ -403,14 +447,6 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         timeOffsetMs: detection.timeOffsetMs,
         timingBasis: evidence.timingBasis,
       };
-      await c.query(
-        'INSERT INTO defects(id,tenant_id,road_id,segment_id,data) VALUES($1,$2,$3,$4,$5)',
-        [defectId, actor.tenantId, road.id, defect.segmentId, JSON.stringify(defect)],
-      );
-      await c.query(
-        'INSERT INTO evidence(id,tenant_id,media_id,defect_id,data) VALUES($1,$2,$3,$4,$5)',
-        [evidence.id, actor.tenantId, media.id, defectId, JSON.stringify(evidence)],
-      );
       mapping[String(index)] = defectId;
       const unlocated = Math.max(0, (job.result.unlocatedDetections || 0) - 1);
       const result = {
@@ -421,18 +457,51 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         unlocatedDetections: unlocated,
         inspectionRequired: unlocated > 0,
       };
-      await c.query('UPDATE jobs SET result=$3,updated_at=now() WHERE tenant_id=$1 AND id=$2', [
-        actor.tenantId,
-        id,
-        JSON.stringify(result),
-      ]);
+      const updatedJob = await c.collection('jobs').findOneAndUpdate(
+        {
+          tenant_id: actor.tenantId,
+          id,
+          status: 'completed',
+          [`result.observationDefectIds.${index}`]: { $exists: false },
+        },
+        { $set: { result, updated_at: new Date() } },
+        { ...opts, returnDocument: 'after', projection: { _id: 0 } },
+      );
+      if (!updatedJob) {
+        const latest = await c
+          .collection('jobs')
+          .findOne({ tenant_id: actor.tenantId, id }, { ...opts, projection: { _id: 0 } });
+        const existingId = latest?.result?.observationDefectIds?.[String(index)];
+        if (existingId) return this.assets.get(actor, 'defects', existingId, c);
+        conflict();
+      }
+      await c.collection('defects').insertOne(
+        {
+          id: defectId,
+          tenant_id: actor.tenantId,
+          road_id: road.id,
+          segment_id: defect.segmentId,
+          version: 1,
+          data: defect,
+          location: { type: 'Point', coordinates: [defect.longitude, defect.latitude] },
+        },
+        opts,
+      );
+      await c.collection('evidence').insertOne(
+        {
+          id: evidence.id,
+          tenant_id: actor.tenantId,
+          media_id: media.id,
+          defect_id: defectId,
+          data: evidence,
+        },
+        opts,
+      );
       const survey = await this.assets.get(actor, 'surveys', job.survey_id, c, true);
       survey.defectsDetected++;
-      await c.query('UPDATE surveys SET data=$3 WHERE tenant_id=$1 AND id=$2', [
-        actor.tenantId,
-        survey.id,
-        JSON.stringify(survey),
-      ]);
+      await c
+        .collection('surveys')
+        .updateOne({ tenant_id: actor.tenantId, id: survey.id }, { $set: { data: survey } }, opts);
       await audit(c, actor, 'observation.located', 'defect', defectId, {
         jobId: id,
         index,
@@ -443,15 +512,15 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       return defect;
     });
   }
-  async media(actor: Principal, id: string) {
+  async media(actor: Principal, id: string): Promise<Record<string, any>> {
     identifier(id);
-    const row = (
-      await this.db.query('SELECT * FROM media WHERE tenant_id=$1 AND id=$2', [actor.tenantId, id])
-    ).rows[0];
+    const row = await this.db
+      .collection<Record<string, any>>('media')
+      .findOne({ tenant_id: actor.tenantId, id }, { projection: { _id: 0 } });
     if (!row) throw new BadRequestException('Evidence was not found.');
     return row;
   }
-  async readMedia(actor: Principal, id: string) {
+  async readMedia(actor: Principal, id: string): Promise<Record<string, any> & { bytes: Buffer }> {
     const media = await this.media(actor, id),
       bytes = await this.evidenceStore.read(media.storage_key);
     if (digest(bytes) !== media.sha256)
@@ -463,13 +532,34 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     this.running = true;
     let job: any;
     try {
+      const nowDate = new Date();
       await this.db.tx(async (c) => {
-        const expired = await c.query(
-          `UPDATE jobs SET status='failed',error='Worker lease expired after the retry budget was exhausted.',lease_until=NULL,lease_token=NULL,updated_at=now()
-           WHERE (tenant_id,id) IN (SELECT tenant_id,id FROM jobs WHERE status='processing' AND lease_until<now() AND attempts>=retry_limit ORDER BY lease_until LIMIT 100 FOR UPDATE SKIP LOCKED)
-           RETURNING tenant_id,id,media_id,attempts,error`,
-        );
-        for (const stale of expired.rows) {
+        const opts = sessionOptions(c);
+        const expiredError = 'Worker lease expired after the retry budget was exhausted.';
+        for (let i = 0; i < 100; i++) {
+          const stale = await c.collection('jobs').findOneAndUpdate(
+            {
+              status: 'processing',
+              lease_until: { $lt: nowDate },
+              $expr: { $gte: ['$attempts', '$retry_limit'] },
+            },
+            {
+              $set: {
+                status: 'failed',
+                error: expiredError,
+                lease_until: null,
+                lease_token: null,
+                updated_at: nowDate,
+              },
+            },
+            {
+              ...opts,
+              sort: { lease_until: 1 },
+              returnDocument: 'after',
+              projection: { _id: 0, tenant_id: 1, id: 1, media_id: 1, attempts: 1, error: 1 },
+            },
+          );
+          if (!stale) break;
           await audit(c, this.workerActor(stale.tenant_id), 'job.failed', 'job', stale.id, {
             mediaId: stale.media_id,
             attempts: stale.attempts,
@@ -479,13 +569,30 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         }
       });
       const lease = uuid();
-      job = (
-        await this.db.query(
-          `UPDATE jobs SET status='processing',attempts=attempts+1,lease_until=now()+interval '3 minutes',lease_token=$1,updated_at=now()
-        WHERE (tenant_id,id)=(SELECT tenant_id,id FROM jobs WHERE attempts<retry_limit AND ((status='queued' AND available_at<=now()) OR (status='processing' AND lease_until<now())) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`,
-          [lease],
-        )
-      ).rows[0];
+      const claimNow = new Date();
+      job = await this.db.collection('jobs').findOneAndUpdate(
+        {
+          $expr: { $lt: ['$attempts', '$retry_limit'] },
+          $or: [
+            { status: 'queued', available_at: { $lte: claimNow } },
+            { status: 'processing', lease_until: { $lt: claimNow } },
+          ],
+        },
+        {
+          $set: {
+            status: 'processing',
+            lease_until: new Date(claimNow.getTime() + 3 * 60 * 1000),
+            lease_token: lease,
+            updated_at: claimNow,
+          },
+          $inc: { attempts: 1 },
+        },
+        {
+          sort: { created_at: 1 },
+          returnDocument: 'after',
+          projection: { _id: 0 },
+        },
+      );
       if (!job) return;
       const actor: Principal = {
         id: '00000000-0000-4000-8000-000000000000',
@@ -559,11 +666,23 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         const failed = (error as any)?.permanent || job.attempts >= job.retry_limit;
         await this.db
           .tx(async (c) => {
-            const changed = await c.query(
-              `UPDATE jobs SET status=$4,error=$5,available_at=now()+interval '15 seconds'*attempts,lease_until=NULL,lease_token=NULL,updated_at=now() WHERE tenant_id=$1 AND id=$2 AND lease_token=$3 RETURNING id`,
-              [job.tenant_id, job.id, job.lease_token, failed ? 'failed' : 'queued', message],
+            const opts = sessionOptions(c);
+            const failNow = new Date();
+            const changed = await c.collection('jobs').findOneAndUpdate(
+              { tenant_id: job.tenant_id, id: job.id, lease_token: job.lease_token },
+              {
+                $set: {
+                  status: failed ? 'failed' : 'queued',
+                  error: message,
+                  available_at: new Date(failNow.getTime() + 15000 * job.attempts),
+                  lease_until: null,
+                  lease_token: null,
+                  updated_at: failNow,
+                },
+              },
+              { ...opts, returnDocument: 'after', projection: { _id: 0, id: 1 } },
             );
-            if (changed.rowCount && failed) {
+            if (changed && failed) {
               await audit(c, this.workerActor(job.tenant_id), 'job.failed', 'job', job.id, {
                 mediaId: job.media_id,
                 attempts: job.attempts,
@@ -593,12 +712,13 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     result: z.infer<typeof resultSchema>,
   ) {
     await this.db.tx(async (c) => {
-      const row = (
-        await c.query(
-          'SELECT lease_token,status FROM jobs WHERE tenant_id=$1 AND id=$2 FOR UPDATE',
-          [actor.tenantId, job.id],
-        )
-      ).rows[0];
+      const opts = sessionOptions(c);
+      const row = await c
+        .collection('jobs')
+        .findOne(
+          { tenant_id: actor.tenantId, id: job.id },
+          { ...opts, projection: { _id: 0, lease_token: 1, status: 1 } },
+        );
       if (!row || row.lease_token !== job.lease_token || row.status !== 'processing') return;
       const survey = await this.assets.get(actor, 'surveys', job.survey_id, c, true),
         settings = await this.assets.settings(actor, c),
@@ -630,15 +750,20 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
             unlocated++;
             continue;
           }
-          await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-            `${actor.tenantId}:${best.road.id}`,
-          ]);
           const existing = (
-            await c.query(
-              "SELECT data FROM defects WHERE tenant_id=$1 AND road_id=$2 AND data->>'type'=$3 AND data->>'status' NOT IN ('closed','rejected') FOR UPDATE",
-              [actor.tenantId, best.road.id, det.type],
-            )
-          ).rows.map((r) => r.data);
+            await c
+              .collection('defects')
+              .find(
+                {
+                  tenant_id: actor.tenantId,
+                  road_id: best.road.id,
+                  'data.type': det.type,
+                  'data.status': { $nin: ['closed', 'rejected'] },
+                },
+                { ...opts, projection: { _id: 0, data: 1 } },
+              )
+              .toArray()
+          ).map((r) => r.data);
           // Spatial proximity is only a review hint: disjoint neighbouring potholes must not be merged automatically.
           const possibleDuplicateIds = existing
             .filter(
@@ -710,25 +835,37 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
             timeOffsetMs: det.timeOffsetMs,
             timingBasis: evidence.timingBasis,
           };
-          await c.query(
-            'INSERT INTO defects(id,tenant_id,road_id,segment_id,data) VALUES($1,$2,$3,$4,$5)',
-            [id, actor.tenantId, d.roadId, d.segmentId, JSON.stringify(d)],
+          await c.collection('defects').insertOne(
+            {
+              id,
+              tenant_id: actor.tenantId,
+              road_id: d.roadId,
+              segment_id: d.segmentId,
+              version: 1,
+              data: d,
+              location: { type: 'Point', coordinates: [d.longitude, d.latitude] },
+            },
+            opts,
           );
           created++;
-          await c.query(
-            'INSERT INTO evidence(id,tenant_id,media_id,defect_id,data) VALUES($1,$2,$3,$4,$5)',
-            [evidence.id, actor.tenantId, media.id, d.id, JSON.stringify(evidence)],
+          await c.collection('evidence').insertOne(
+            {
+              id: evidence.id,
+              tenant_id: actor.tenantId,
+              media_id: media.id,
+              defect_id: d.id,
+              data: evidence,
+            },
+            opts,
           );
           defectIds.push(d.id);
           observationDefectIds[String(index)] = d.id;
         }
       survey.framesProcessed += result.frameCount;
       survey.defectsDetected += created;
-      await c.query('UPDATE surveys SET data=$3 WHERE tenant_id=$1 AND id=$2', [
-        actor.tenantId,
-        survey.id,
-        JSON.stringify(survey),
-      ]);
+      await c
+        .collection('surveys')
+        .updateOne({ tenant_id: actor.tenantId, id: survey.id }, { $set: { data: survey } }, opts);
       const stored = {
         ...result,
         createdDefects: created,
@@ -740,9 +877,20 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           ? 'Unlocated observations retained here; calibrated geolocation and road review are required before map placement.'
           : null,
       };
-      await c.query(
-        "UPDATE jobs SET status='completed',result=$3,pipeline_version=$4,error=NULL,lease_until=NULL,lease_token=NULL,updated_at=now() WHERE tenant_id=$1 AND id=$2",
-        [actor.tenantId, job.id, JSON.stringify(stored), result.pipelineVersion],
+      await c.collection('jobs').updateOne(
+        { tenant_id: actor.tenantId, id: job.id, lease_token: job.lease_token },
+        {
+          $set: {
+            status: 'completed',
+            result: stored,
+            pipeline_version: result.pipelineVersion,
+            error: null,
+            lease_until: null,
+            lease_token: null,
+            updated_at: new Date(),
+          },
+        },
+        opts,
       );
       await audit(c, actor, 'job.completed', 'job', job.id, {
         mediaId: media.id,

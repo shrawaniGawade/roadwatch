@@ -76,7 +76,7 @@ Stop everything with `powershell -File .\stop-demo.ps1`.
    *the person who reports a repair cannot verify it* — independent verification
    is enforced by the API.
 
-7. **(30 s) Architecture.** Next.js 16 → NestJS API → PostgreSQL/PostGIS →
+7. **(30 s) Architecture.** Next.js 16 → NestJS API → MongoDB (2dsphere) →
    FastAPI vision service. 5 roles, multi-tenant isolation, job queue with
    leases and retries, SHA-256 evidence storage, 67 automated tests.
 
@@ -85,7 +85,7 @@ Stop everything with `powershell -File .\stop-demo.ps1`.
 ## What is real vs. not — say it exactly like this
 
 **Real, and you can prove it live:**
-- 44 API routes, 20 database tables, 5 roles, session auth, audit trail
+- 44 API routes, 20 database collections, 5 roles, session auth, audit trail
 - Live defect creation with the weighted priority formula
 - Review workflow with version-conflict protection
 - Work orders with enforced independent verification

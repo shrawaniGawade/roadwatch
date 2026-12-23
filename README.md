@@ -8,7 +8,7 @@ model; the included demonstration is not a claim about real road hazards.
 
 ## Run locally
 
-Requirements: Node.js 24, Python 3.12, npm, uv, PostgreSQL 14+.
+Requirements: Node.js 24, Python 3.12, npm, uv, MongoDB 7+.
 
 ```sh
 npm run setup
@@ -19,7 +19,7 @@ Open **http://localhost:3000**. Generated administrator and local team credentia
 are in **`.local/credentials.txt`**. Secrets, evidence, model weights and local
 database files are excluded from Git. Setup preserves existing credentials.
 
-The local database uses port 55432; API 3001; vision 8001; web 3000. See
+The local database uses port 27017; API 3001; vision 8001; web 3000. See
 [deployment and recovery instructions](docs/DEPLOYMENT.md) for containers, HTTPS,
 S3, process management and remaining operational acceptance work.
 
@@ -48,7 +48,7 @@ flowchart LR
   Camera[Webcam / authorized CCTV / vehicle camera] --> Edge[Python capture + SQLite spool]
   Browser[Next.js 16 + React 19 + MapLibre] --> API[NestJS 11 / TypeScript API]
   Edge -->|TLS + device token + checksum| API
-  API --> DB[(PostgreSQL + PostGIS)]
+  API --> DB[(MongoDB + 2dsphere)]
   API --> Store[(Private local / S3 evidence)]
   DB --> Jobs[Leased processing worker]
   Store --> Jobs
@@ -58,18 +58,17 @@ flowchart LR
   DB --> Review[Human evidence and location review]
   Review --> Maintenance[Versioned maintenance workflow]
   Maintenance --> DB
-  DB --> Alerts[SQL outbox / overdue notifications]
+  DB --> Alerts[Outbox / overdue notifications]
 ```
 
 Next.js handles the browser application. NestJS modules own operational APIs and
 authorization. Python owns decoding, inference and geometry because that is where
 the relevant numerical/model tooling is maintained. Shared TypeScript domain code
-keeps API and UI units, statuses and priority rules consistent. PostgreSQL supplies
-durable transactions, leases and audit state. PostGIS is required in the container
-deployment; local startup explicitly reports approximate spatial mode if absent.
+keeps API and UI units, statuses and priority rules consistent. MongoDB supplies
+durable transactions (with a replica set), leases, `2dsphere` geospatial indexing, and audit state.
 
 RabbitMQ, Temporal and Kubernetes are architectural expansion options from the
-design study, not unused mandatory services. The implemented queue uses SQL leases
+design study, not unused mandatory services. The implemented queue uses atomic MongoDB leases
 and transaction fencing; lifecycle state is persisted in the database. This keeps
 the chosen operational stack concrete and testable.
 

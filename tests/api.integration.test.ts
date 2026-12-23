@@ -3,14 +3,23 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Pool } from 'pg';
+import { MongoClient } from 'mongodb';
 import { createEvidenceStore } from '@roadwatch/storage';
 const require = createRequire(import.meta.url);
 const { hashPassword } = require('../apps/api/dist/credentials.js');
 const base = process.env.API_URL || 'http://127.0.0.1:3001';
 const origin = process.env.APP_ORIGIN || 'http://localhost:3000';
-const connection = process.env.API_TEST_DATABASE_URL || process.env.DATABASE_URL;
-const db = new Pool({ connectionString: connection });
+const connection = process.env.API_TEST_DATABASE_URL || process.env.MONGODB_URI || process.env.DATABASE_URL;
+function resolveDbName(uri: string) {
+  let dbName = process.env.MONGODB_DB || 'roadwatch';
+  try {
+    const pathname = new URL(uri).pathname.replace(/^\/+/, '');
+    if (pathname) dbName = decodeURIComponent(pathname);
+  } catch {}
+  return dbName;
+}
+const client = new MongoClient(connection || 'mongodb://127.0.0.1:27017/roadwatch');
+const db = client.db(resolveDbName(connection || 'mongodb://127.0.0.1:27017/roadwatch'));
 const marker = `api-integration-${randomUUID().slice(0, 8)}`;
 const tenantId = randomUUID(),
   otherTenant = randomUUID();
@@ -23,34 +32,6 @@ let road: any;
 
 const accountLimitKeys = () =>
   emails.map((email) => `email:${createHash('sha256').update(email).digest('hex')}`);
-
-// Exercise the real consumer twice, but partition its reads and housekeeping to
-// these fixtures so running this suite cannot publish another tenant's outbox.
-const scopedWorkerPool = {
-  async connect() {
-    const client = await db.connect();
-    return {
-      async query(sql: string, values: unknown[] = []) {
-        if (sql.startsWith('SELECT * FROM outbox WHERE '))
-          return client.query(sql.replace('WHERE ', 'WHERE tenant_id=$1 AND '), [tenantId]);
-        if (sql.startsWith('SELECT tenant_id,data FROM work_orders WHERE '))
-          return client.query(sql.replace('WHERE ', 'WHERE tenant_id=$1 AND '), [tenantId]);
-        if (sql.startsWith('DELETE FROM sessions WHERE '))
-          return client.query(sql + ' AND user_id IN (SELECT id FROM users WHERE tenant_id=$1)', [
-            tenantId,
-          ]);
-        if (sql.startsWith('DELETE FROM login_limits WHERE '))
-          return client.query(sql + ' AND key=ANY($1::text[])', [accountLimitKeys()]);
-        if (sql.startsWith('INSERT INTO automation_status('))
-          return client.query(sql.replace("VALUES('inbox',", 'VALUES($2,'), [...values, workerId]);
-        return client.query(sql, values);
-      },
-      release() {
-        client.release();
-      },
-    };
-  },
-};
 
 async function request(
   path: string,
@@ -89,7 +70,7 @@ async function login(role: string, email: string, password: string) {
 }
 
 before(async () => {
-  assert.ok(connection, 'An explicit integration PostgreSQL connection is required.');
+  assert.ok(connection, 'An explicit integration MongoDB connection is required.');
   assert.notEqual(
     process.env.NODE_ENV,
     'production',
@@ -100,38 +81,42 @@ before(async () => {
     'Enable DEMO_SEED or explicitly authorize RUN_API_INTEGRATION_TESTS.',
   );
   assert.ok(
-    ['localhost', '127.0.0.1', '[::1]', 'postgres'].includes(new URL(connection!).hostname) ||
-      process.env.RUN_API_INTEGRATION_TESTS === 'true',
+    ['localhost', '127.0.0.1', '[::1]', 'database', 'mongo', 'mongodb'].includes(
+      new URL(connection!).hostname,
+    ) || process.env.RUN_API_INTEGRATION_TESTS === 'true',
     'Non-local databases require explicit integration authorization.',
   );
   assert.ok((await fetch(base + '/v1/health')).ok, 'Start API before integration tests');
+  await client.connect();
   for (const id of [tenantId, otherTenant]) {
-    await db.query('INSERT INTO tenants(id,name,settings) VALUES($1,$2,$3)', [
+    await db.collection('tenants').insertOne({
       id,
-      marker,
-      JSON.stringify({
+      name: marker,
+      is_demo: false,
+      settings: {
         organizationName: marker,
         defaultRegion: 'Integration region',
         retentionDays: 30,
         version: 1,
-      }),
-    ]);
+      },
+      version: 1,
+      created_at: new Date(),
+    });
     createdTenants.push(id);
   }
   for (const role of ['admin', 'reviewer', 'planner', 'crew', 'viewer', 'outsider']) {
     const email = `${marker}-${role}@example.test`;
     emails.push(email);
-    await db.query(
-      'INSERT INTO users(id,tenant_id,email,name,role,password_hash) VALUES($1,$2,$3,$4,$5,$6)',
-      [
-        randomUUID(),
-        role === 'outsider' ? otherTenant : tenantId,
-        email,
-        `Isolated integration ${role}`,
-        role === 'outsider' ? 'viewer' : role,
-        await hashPassword(password),
-      ],
-    );
+    await db.collection('users').insertOne({
+      id: randomUUID(),
+      tenant_id: role === 'outsider' ? otherTenant : tenantId,
+      email,
+      name: `Isolated integration ${role}`,
+      role: role === 'outsider' ? 'viewer' : role,
+      password_hash: await hashPassword(password),
+      active: true,
+      created_at: new Date(),
+    });
     await login(role, email, password);
   }
   [road] = await ok('/roads/import', 'planner', 'POST', {
@@ -161,54 +146,43 @@ after(async () => {
   try {
     if (!createdTenants.length) return;
     const keys = (
-      await db.query('SELECT storage_key FROM media WHERE tenant_id=ANY($1::uuid[])', [
-        createdTenants,
-      ])
-    ).rows.map((row) => row.storage_key);
-    const client = await db.connect();
-    try {
-      await client.query('BEGIN');
-      // Fence event publication before removing only this run's rows in FK order.
-      await client.query('SELECT id FROM outbox WHERE tenant_id=ANY($1::uuid[]) FOR UPDATE', [
-        createdTenants,
-      ]);
-      if ((await client.query("SELECT to_regclass('public.notifications') AS t")).rows[0].t)
-        await client.query('DELETE FROM notifications WHERE tenant_id=ANY($1::uuid[])', [
-          createdTenants,
-        ]);
-      for (const table of [
-        'evidence',
-        'work_order_defects',
-        'work_orders',
-        'upload_requests',
-        'jobs',
-        'media',
-        'defects',
-        'surveys',
-        'calibrations',
-        'devices',
-        'segments',
-        'roads',
-        'audit',
-        'outbox',
-        'users',
-      ])
-        await client.query(`DELETE FROM ${table} WHERE tenant_id=ANY($1::uuid[])`, [
-          createdTenants,
-        ]);
-      await client.query('DELETE FROM tenants WHERE id=ANY($1::uuid[])', [createdTenants]);
-      await client.query('DELETE FROM login_limits WHERE key=ANY($1::text[])', [
-        accountLimitKeys(),
-      ]);
-      if ((await client.query("SELECT to_regclass('public.automation_status') AS t")).rows[0].t)
-        await client.query('DELETE FROM automation_status WHERE worker=$1', [workerId]);
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
+      await db
+        .collection('media')
+        .find({ tenant_id: { $in: createdTenants } }, { projection: { _id: 0, storage_key: 1 } })
+        .toArray()
+    ).map((row) => row.storage_key);
+    const userIds = (
+      await db
+        .collection('users')
+        .find({ tenant_id: { $in: createdTenants } }, { projection: { _id: 0, id: 1 } })
+        .toArray()
+    ).map((row) => row.id);
+    if (userIds.length) {
+      await db.collection('sessions').deleteMany({ user_id: { $in: userIds } });
     }
+    await db.collection('notifications').deleteMany({ tenant_id: { $in: createdTenants } });
+    for (const table of [
+      'evidence',
+      'work_order_defects',
+      'work_orders',
+      'upload_requests',
+      'jobs',
+      'media',
+      'defects',
+      'surveys',
+      'calibrations',
+      'devices',
+      'segments',
+      'roads',
+      'audit',
+      'outbox',
+      'users',
+    ]) {
+      await db.collection(table).deleteMany({ tenant_id: { $in: createdTenants } });
+    }
+    await db.collection('tenants').deleteMany({ id: { $in: createdTenants } });
+    await db.collection('login_limits').deleteMany({ key: { $in: accountLimitKeys() } });
+    await db.collection('automation_status').deleteMany({ worker: workerId });
     const store = createEvidenceStore();
     try {
       for (const key of keys) await store.remove(key);
@@ -216,12 +190,11 @@ after(async () => {
       await store.close?.();
     }
     assert.equal(
-      (await db.query('SELECT count(*) FROM tenants WHERE id=ANY($1::uuid[])', [createdTenants]))
-        .rows[0].count,
-      '0',
+      await db.collection('tenants').countDocuments({ id: { $in: createdTenants } }),
+      0,
     );
   } finally {
-    await db.end();
+    await client.close();
   }
 });
 
@@ -347,12 +320,11 @@ test('manual observation -> review -> assignment -> repair -> independent verifi
   const audit = await ok('/audit');
   assert.ok(audit.some((a: any) => a.entityId === order.id && a.action === 'work_order.verify'));
   const stored = (
-    await db.query('SELECT data FROM work_orders WHERE tenant_id=$1 AND id=$2', [
-      tenantId,
-      order.id,
-    ])
-  ).rows[0].data;
-  assert.equal(stored.version, reopened.version, 'Final state must be in PostgreSQL');
+    await db
+      .collection('work_orders')
+      .findOne({ tenant_id: tenantId, id: order.id }, { projection: { _id: 0, data: 1 } })
+  )?.data;
+  assert.equal(stored.version, reopened.version, 'Final state must be in MongoDB');
 });
 
 test('invalid coordinates and mismatched segments cannot create misleading road records', async () => {
@@ -454,13 +426,8 @@ test('device-scoped, checksum-verified uploads deduplicate and preserve private 
   assert.ok(evidence.ok);
   assert.deepEqual(Buffer.from(await evidence.arrayBuffer()), png);
   assert.equal(
-    (
-      await db.query('SELECT count(*) FROM jobs WHERE tenant_id=$1 AND media_id=$2', [
-        tenantId,
-        receipt.mediaId,
-      ])
-    ).rows[0].count,
-    '1',
+    await db.collection('jobs').countDocuments({ tenant_id: tenantId, media_id: receipt.mediaId }),
+    1,
   );
   // A no-model service must fail honestly; a configured model can reject this tiny
   // image on quality. Neither outcome is allowed to create invented road defects.
@@ -490,10 +457,11 @@ test('exports are authenticated and contain stable road identifiers, units and u
 test('internal inbox consumes committed events once and acknowledges within the tenant', async () => {
   const { initialize, tick } = await import('../apps/automation/src/worker.mjs');
   await initialize(db);
-  await tick(scopedWorkerPool);
+  const scope = { tenantId, accountLimitKeys: accountLimitKeys(), workerId };
+  await tick(db, scope);
   const first = await ok('/notifications');
   assert.ok(first.length > 0);
-  await tick(scopedWorkerPool);
+  await tick(db, scope);
   assert.equal((await ok('/notifications')).length, first.length);
   assert.deepEqual(await ok('/notifications', 'outsider'), []);
   await ok(`/notifications/${first[0].id}/acknowledge`, 'admin', 'POST', {});

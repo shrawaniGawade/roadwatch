@@ -1,14 +1,18 @@
 name: roadwatch
 services:
   database:
-    image: postgis/postgis:17-3.5
-    environment:
-      POSTGRES_DB: roadwatch
-      POSTGRES_USER: roadwatch
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a strong database password in .env.compose}
-    volumes: ["postgres:/var/lib/postgresql/data"]
+    image: mongo:8.0
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    volumes: ["mongo:/data/db"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U roadwatch -d roadwatch"]
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--eval",
+          "try { rs.status().ok } catch (e) { rs.initiate({_id:'rs0', members:[{_id:0, host:'database:27017'}]}).ok }",
+        ]
       interval: 5s
       retries: 12
     restart: unless-stopped
@@ -46,8 +50,9 @@ services:
       NODE_ENV: production
       PORT: 3001
       API_HOST: 0.0.0.0
-      DATABASE_URL: postgresql://roadwatch:${POSTGRES_PASSWORD}@database:5432/roadwatch
-      POSTGIS_REQUIRED: "true"
+      DATABASE_URL: ${DATABASE_URL:-mongodb://database:27017/roadwatch?replicaSet=rs0}
+      SPATIAL_REQUIRED: "true"
+      MONGODB_REQUIRE_TRANSACTIONS: "true"
       ADMIN_EMAIL: ${ADMIN_EMAIL:?Set administrator email}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set administrator password}
       SESSION_SECRET: ${SESSION_SECRET:?Set session secret}
@@ -80,7 +85,7 @@ services:
     image: roadwatch-app:local
     command: ["node", "apps/automation/src/worker.mjs"]
     environment:
-      DATABASE_URL: postgresql://roadwatch:${POSTGRES_PASSWORD}@database:5432/roadwatch
+      DATABASE_URL: ${DATABASE_URL:-mongodb://database:27017/roadwatch?replicaSet=rs0}
       AUTOMATION_INTERVAL_MS: 30000
     depends_on: {api: {condition: service_healthy}}
     restart: unless-stopped
@@ -99,7 +104,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     networks: [private, public]
 volumes:
-  postgres:
+  mongo:
   evidence:
 networks:
   private: {internal: true}

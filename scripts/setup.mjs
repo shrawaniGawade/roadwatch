@@ -30,8 +30,8 @@ if (!existsSync('.env')) {
   console.log('Generated local secrets. Credentials saved to .local/credentials.txt.');
 }
 process.loadEnvFile('.env');
-if (process.env.DATABASE_URL === 'postgresql://roadwatch@127.0.0.1:55432/roadwatch')
-  database('start');
+if (process.env.DATABASE_URL?.startsWith('mongodb://127.0.0.1:27017/roadwatch'))
+  await database('start');
 if (!process.argv.includes('--env-only')) {
   run('npm', ['ci']);
   if (!existsSync('.venv/bin/python')) run('uv', ['venv', '--python', '3.12', '.venv']);

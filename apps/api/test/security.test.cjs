@@ -80,12 +80,18 @@ test('reviewer field estimates preserve unknown depth, derive estimated area, an
     depth: unknownMeasurement('mm'),
     area: unknownMeasurement('m2'),
   };
-  const queries = [];
+  const writes = [];
   const client = {
-    query: async (sql, args) => {
-      queries.push({ sql, args });
-      return { rows: [] };
-    },
+    collection: (name) => ({
+      updateOne: async (filter, update) => {
+        writes.push({ op: 'updateOne', name, filter, update });
+        return { matchedCount: 1 };
+      },
+      insertOne: async (doc) => {
+        writes.push({ op: 'insertOne', name, doc });
+        return { insertedId: doc.id };
+      },
+    }),
   };
   const service = new FindingsService(
     { tx: async (callback) => callback(client) },
@@ -103,7 +109,7 @@ test('reviewer field estimates preserve unknown depth, derive estimated area, an
   assert.equal(updated.area.status, 'estimated');
   assert.equal(updated.depth.value, null);
   assert.equal(updated.version, 2);
-  assert.ok(queries.some(({ sql }) => sql.startsWith('INSERT INTO audit')));
+  assert.ok(writes.some((w) => w.op === 'insertOne' && w.name === 'audit'));
   await assert.rejects(
     service.recordMeasurements(actor, id, {
       expectedVersion: 1,

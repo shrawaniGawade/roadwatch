@@ -1,9 +1,17 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
-import { Pool } from 'pg';
+import { MongoClient } from 'mongodb';
 
 const createdDefects: string[] = [];
 const observationNote = 'Browser test: field inspection needed at road approach';
+function resolveDbName(uri: string) {
+  let dbName = process.env.MONGODB_DB || 'roadwatch';
+  try {
+    const pathname = new URL(uri).pathname.replace(/^\/+/, '');
+    if (pathname) dbName = decodeURIComponent(pathname);
+  } catch {}
+  return dbName;
+}
 test.beforeAll(() => {
   expect(process.env.NODE_ENV).not.toBe('production');
   expect(process.env.DEMO_SEED).toBe('true');
@@ -13,42 +21,33 @@ test.beforeAll(() => {
 });
 test.afterAll(async () => {
   if (!createdDefects.length) return;
-  const db = new Pool({ connectionString: process.env.DATABASE_URL });
-  const client = await db.connect();
+  const uri = process.env.MONGODB_URI || process.env.DATABASE_URL!;
+  const client = new MongoClient(uri);
+  await client.connect();
+  const db = client.db(resolveDbName(uri));
   try {
-    await client.query('BEGIN');
     for (const id of createdDefects) {
-      const row = (
-        await client.query('SELECT tenant_id,data FROM defects WHERE id=$1 FOR UPDATE', [id])
-      ).rows[0];
+      const row = await db
+        .collection('defects')
+        .findOne({ id }, { projection: { _id: 0, tenant_id: 1, data: 1 } });
       expect(row?.data.description).toBe(observationNote);
       expect(row?.data.status).toBe('candidate');
       expect(row?.data.version).toBe(1);
-      await client.query(
-        'SELECT id FROM outbox WHERE tenant_id=$1 AND aggregate_id=$2 FOR UPDATE',
-        [row.tenant_id, id],
-      );
-      await client.query('DELETE FROM notifications WHERE tenant_id=$1 AND entity_id=$2', [
-        row.tenant_id,
-        id,
-      ]);
-      await client.query('DELETE FROM outbox WHERE tenant_id=$1 AND aggregate_id=$2', [
-        row.tenant_id,
-        id,
-      ]);
-      await client.query('DELETE FROM audit WHERE tenant_id=$1 AND entity_id=$2', [
-        row.tenant_id,
-        id,
-      ]);
-      await client.query('DELETE FROM defects WHERE tenant_id=$1 AND id=$2', [row.tenant_id, id]);
+      await db
+        .collection('notifications')
+        .deleteMany({ tenant_id: row!.tenant_id, entity_id: id });
+      await db
+        .collection('outbox')
+        .deleteMany({ tenant_id: row!.tenant_id, aggregate_id: id });
+      await db
+        .collection('audit')
+        .deleteMany({ tenant_id: row!.tenant_id, entity_id: id });
+      await db
+        .collection('defects')
+        .deleteMany({ tenant_id: row!.tenant_id, id });
     }
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
   } finally {
-    client.release();
-    await db.end();
+    await client.close();
   }
 });
 

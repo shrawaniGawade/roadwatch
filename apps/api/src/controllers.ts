@@ -22,7 +22,7 @@ import { dashboardMetrics } from '@roadwatch/domain';
 import { AssetsService } from './assets.service';
 import { FindingsService } from './findings.service';
 import { MediaService } from './media.service';
-import { Database } from './database';
+import { Database, sessionOptions } from './database';
 import {
   AuthService,
   AuthedRequest,
@@ -42,7 +42,7 @@ export class HealthController {
     return { status: 'ok', service: 'roadwatch-api', time: now() };
   }
   @Get('ready') async ready() {
-    await this.db.query('SELECT 1');
+    await this.db.ping();
     let vision: any = { ready: false, reason: 'Vision service is unavailable.' };
     try {
       const r = await fetch(`${process.env.VISION_URL || 'http://127.0.0.1:8001'}/ready`, {
@@ -54,18 +54,22 @@ export class HealthController {
       fresh: false,
       reason: 'Automation worker has not reported a successful cycle.',
     };
-    if ((await this.db.query("SELECT to_regclass('public.automation_status') AS t")).rows[0].t) {
-      const row = (
-        await this.db.query('SELECT max(last_success_at) AS latest FROM automation_status')
-      ).rows[0];
-      if (row.latest) {
-        const ageSeconds = Math.max(0, (Date.now() - new Date(row.latest).getTime()) / 1000);
-        automation = {
-          fresh: ageSeconds < 120,
-          lastSuccessAt: row.latest,
-          ageSeconds: Math.round(ageSeconds),
-        };
-      }
+    const latestDoc = await this.db
+      .collection('automation_status')
+      .find({}, { projection: { _id: 0, last_success_at: 1 } })
+      .sort({ last_success_at: -1 })
+      .limit(1)
+      .next();
+    if (latestDoc?.last_success_at) {
+      const ageSeconds = Math.max(
+        0,
+        (Date.now() - new Date(latestDoc.last_success_at).getTime()) / 1000,
+      );
+      automation = {
+        fresh: ageSeconds < 120,
+        lastSuccessAt: latestDoc.last_success_at,
+        ageSeconds: Math.round(ageSeconds),
+      };
     }
     return {
       status: 'ready',
@@ -117,9 +121,7 @@ export class AuthController {
     @Req() req: AuthedRequest,
     @Res({ passthrough: true }) res: Response,
   ) {
-    await this.db.query('DELETE FROM sessions WHERE token_hash=$1', [
-      digest(req.cookies[SESSION_COOKIE]),
-    ]);
+    await this.db.collection('sessions').deleteOne({ token_hash: digest(req.cookies[SESSION_COOKIE]) });
     res.clearCookie(SESSION_COOKIE, this.options());
     return { ok: true };
   }
@@ -188,14 +190,21 @@ export class AssetsController {
     return this.assets.settings(r.actor);
   }
   @Get('notifications') async notifications(@Req() r: AuthedRequest) {
-    if (!(await this.db.query("SELECT to_regclass('public.notifications') AS t")).rows[0].t)
-      return [];
-    return (
-      await this.db.query(
-        'SELECT id,title,body,entity_type AS "entityType",entity_id AS "entityId",created_at AS "createdAt",acknowledged_at AS "acknowledgedAt" FROM notifications WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 250',
-        [r.actor.tenantId],
-      )
-    ).rows;
+    const rows = await this.db
+      .collection('notifications')
+      .find({ tenant_id: r.actor.tenantId }, { projection: { _id: 0 } })
+      .sort({ created_at: -1 })
+      .limit(250)
+      .toArray();
+    return rows.map((n) => ({
+      id: n.id,
+      title: n.title,
+      body: n.body,
+      entityType: n.entity_type,
+      entityId: n.entity_id,
+      createdAt: n.created_at,
+      acknowledgedAt: n.acknowledged_at ?? null,
+    }));
   }
   @Post('notifications/:id/acknowledge') async acknowledge(
     @Req() r: AuthedRequest,
@@ -203,17 +212,26 @@ export class AssetsController {
   ) {
     identifier(id);
     return this.db.tx(async (c) => {
-      if (!(await c.query("SELECT to_regclass('public.notifications') AS t")).rows[0].t)
-        throw new BadRequestException('Notifications are not initialized.');
-      const row = (
-        await c.query(
-          'UPDATE notifications SET acknowledged_at=COALESCE(acknowledged_at,now()),acknowledged_by=COALESCE(acknowledged_by,$3) WHERE tenant_id=$1 AND id=$2 RETURNING id,acknowledged_at AS "acknowledgedAt"',
-          [r.actor.tenantId, id, r.actor.id],
-        )
-      ).rows[0];
+      const nowDate = new Date();
+      const row = await c.collection('notifications').findOneAndUpdate(
+        { tenant_id: r.actor.tenantId, id },
+        [
+          {
+            $set: {
+              acknowledged_at: { $ifNull: ['$acknowledged_at', nowDate] },
+              acknowledged_by: { $ifNull: ['$acknowledged_by', r.actor.id] },
+            },
+          },
+        ],
+        {
+          ...sessionOptions(c),
+          returnDocument: 'after',
+          projection: { _id: 0, id: 1, acknowledged_at: 1 },
+        },
+      );
       if (!row) throw new BadRequestException('Notification was not found.');
       await audit(c, r.actor, 'notification.acknowledged', 'notification', id);
-      return row;
+      return { id: row.id, acknowledgedAt: row.acknowledged_at };
     });
   }
 }
@@ -344,15 +362,17 @@ export class ReportsController {
   ) {}
   private async snapshot(r: AuthedRequest, format: string) {
     requireRole(r.actor, 'admin', 'planner', 'reviewer');
-    return this.db.tx(async (c) => {
-      await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-      const data = await this.assets.dashboard(r.actor, c);
-      await audit(c, r.actor, 'report.exported', 'organization', r.actor.tenantId, {
-        format,
-        defectCount: data.defects.length,
-      });
-      return data;
-    });
+    return this.db.tx(
+      async (c) => {
+        const data = await this.assets.dashboard(r.actor, c);
+        await audit(c, r.actor, 'report.exported', 'organization', r.actor.tenantId, {
+          format,
+          defectCount: data.defects.length,
+        });
+        return data;
+      },
+      { repeatableRead: true },
+    );
   }
   @Get('summary') async summary(@Req() r: AuthedRequest) {
     const data = await this.snapshot(r, 'json');
