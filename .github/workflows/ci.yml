@@ -40,6 +40,8 @@ jobs:
       - run: uv pip install --python .venv/bin/python --no-deps -e services/vision -e services/edge
       - run: node scripts/setup.mjs --env-only
       - run: npm run build
+        # next build fails prerendering /_global-error when NODE_ENV is "development".
+        env: {NODE_ENV: production}
       - run: npm test
       - run: npm run test:vision
       - run: npx playwright install --with-deps chromium
