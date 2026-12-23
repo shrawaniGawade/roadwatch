@@ -345,7 +345,9 @@ test('API worker multipart preserves trajectory, calibration, lever arm and unce
               retry_limit: 3,
             };
           }
-          if (name === 'jobs' && update?.$set?.error) {
+          // Only the claimed job (matched by its lease) can fail; the expired-lease sweep
+          // is a conditional update that matches nothing in this fake.
+          if (name === 'jobs' && filter?.lease_token && update?.$set?.error) {
             workerFailure = new Error(String(update.$set.error));
           }
           return null;
