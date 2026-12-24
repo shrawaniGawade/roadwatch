@@ -74,22 +74,38 @@ Local PostgreSQL is version 14.24 without PostGIS. This environment explicitly r
 here. The deployment definition and CI require PostGIS rather than silently accepting
 that fallback.
 
-## Recovery drill
+## Recovery drill (MongoDB)
 
-With application writes stopped, `scripts/backup.mjs` created a custom-format
-PostgreSQL dump and private evidence copy. The dump was restored into the separate
-database `roadwatch_restore_validation`:
+Docker was unavailable, so the drill ran on two separate single-node MongoDB 8.3.16
+replica sets (different ports and data directories) using MongoDB Database Tools
+100.14.0. The source was initialized by the compiled API's own
+`Database.onModuleInit()` (schema, 2dsphere indexes, demo seed).
 
-- Restored snapshot: **8 roads, 20 defects and 5 users**. These include illustrative
-  seed data and early test fixtures present at snapshot time.
-- Both evidence files matched the backup manifest, database sizes and SHA-256 hashes.
-- A temporary API on port 3004 used the restored database and separate evidence copy.
-- Existing administrator authentication, the dashboard and authenticated retrieval
-  of both private objects passed. The temporary API was stopped afterward.
+- Source: 21 of 21 expected collections, 0 unexpected; transactions supported;
+  spatial mode `mongodb_2dsphere`; 2dsphere indexes on `roads.data.geometry`,
+  `segments.data.geometry` and `defects.location`; 91,251 bytes of data.
+- Backup: `scripts/backup.mjs` (`mongodump --archive --gzip`) wrote an 11,312-byte
+  archive in 916 ms, plus two evidence files hashed in `manifest.json`.
+- Restore: `mongorestore --nsFrom='roadwatch.*' --nsTo='roadwatch_restore_drill.*'`
+  into the second replica set took 1,518 ms.
+- Verification: 21 of 21 collections restored. Document counts matched the source for
+  every collection (6 roads, 78 segments, 18 defects, 5 users, 3 devices, 1 survey,
+  1 work order). All indexes were recreated, including the three 2dsphere indexes.
+  A `$geoNear` query on restored roads returned results, and a multi-document
+  `withTransaction()` write committed on the restored replica set.
+- Application check: the compiled `AssetsService.dashboard()` ran against the
+  restored database as the seeded administrator and returned the same counts. The
+  `apps/api` test suite passed (24 of 24).
 
-This validates the local backup/restore path on one host. Off-host recovery, S3 object
-version recovery, point-in-time recovery, restore timing at fleet scale and a live
-cutover have not been exercised.
+The first attempt restored 0 documents while still exiting 0, because the restore
+`--uri` included a database path (see `DEPLOYMENT.md`). Check counts after a restore
+rather than trusting the exit code.
+
+This validates the local MongoDB backup/restore path on one host with demo-sized data.
+Not exercised: off-host or encrypted backup storage, scheduled backups, retention,
+oplog point-in-time recovery, multi-node replica set failover, S3 object version
+recovery, restore timing at production data volume, corrupted-archive handling and a
+live cutover.
 
 ## Remaining field and deployment acceptance
 
