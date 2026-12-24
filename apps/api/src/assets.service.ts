@@ -36,6 +36,16 @@ const deviceSchema = z
     cameraModel: z.string().max(200).optional(),
   })
   .strict();
+/** Shared by the HTTP heartbeat endpoint and the MQTT telemetry gateway, so a
+ * device's GPS/status update is validated identically regardless of transport. */
+export const telemetrySchema = z
+  .object({
+    latitude: z.number().min(-90).max(90).optional(),
+    longitude: z.number().min(-180).max(180).optional(),
+    uploadBacklog: z.number().int().min(0).max(1000000).optional(),
+    status: z.enum(['online', 'degraded']).optional(),
+  })
+  .strict();
 const matrix = z.array(z.array(z.number().finite()).length(3)).length(3);
 const projectionSchema = z
   .object({
@@ -271,23 +281,54 @@ export class AssetsService {
   }
   async heartbeat(actor: Principal, body: unknown) {
     if (!actor.deviceId) throw new ForbiddenException('Device credentials are required.');
-    const input = parse(
-      z
-        .object({
-          latitude: z.number().min(-90).max(90).optional(),
-          longitude: z.number().min(-180).max(180).optional(),
-          uploadBacklog: z.number().int().min(0).max(1000000).optional(),
-          status: z.enum(['online', 'degraded']).optional(),
-        })
-        .strict(),
-      body,
-    );
+    const input = parse(telemetrySchema, body);
     return this.db.tx(async (c) => {
       const d = await this.get(actor, 'devices', actor.deviceId!, c, true);
       Object.assign(d, input, { lastSeenAt: now(), status: input.status || 'online' });
       await c
         .collection('devices')
         .updateOne({ tenant_id: actor.tenantId, id: d.id }, { $set: { data: d } }, sessionOptions(c));
+      return d;
+    });
+  }
+  /**
+   * The MQTT path has no HTTP session or Authorization header to resolve a
+   * Principal from, since the device publishes directly to a broker. The
+   * device token travels inside the message payload instead, and is
+   * validated against the exact same `devices.token_hash` the bearer-token
+   * HTTP path checks — the device is authenticated the same way regardless
+   * of transport, and the resulting update reuses the same validated schema.
+   * Returns null (not an exception) for an unknown/revoked token or invalid
+   * payload, since a misbehaving or spoofed MQTT publisher should be dropped
+   * and logged, not allowed to crash the subscriber.
+   */
+  async applyTelemetryByToken(deviceToken: string, body: unknown) {
+    const parsed = telemetrySchema.extend({ deviceToken: z.string().min(16).max(200) }).safeParse({
+      ...(typeof body === 'object' && body ? body : {}),
+      deviceToken,
+    });
+    if (!parsed.success) return { ok: false as const, reason: 'invalid_payload' };
+    return this.db.tx(async (c) => {
+      const device = await c
+        .collection('devices')
+        .findOne({ token_hash: digest(deviceToken) }, { ...sessionOptions(c), projection: { _id: 0 } });
+      if (!device || device.data.status === 'revoked') return { ok: false as const, reason: 'unknown_device' };
+      const d = device.data;
+      Object.assign(d, {
+        latitude: parsed.data.latitude,
+        longitude: parsed.data.longitude,
+        uploadBacklog: parsed.data.uploadBacklog,
+        lastSeenAt: now(),
+        status: parsed.data.status || 'online',
+      });
+      // Not audited: GPS/telemetry updates can arrive every few seconds per
+      // device, and the existing HTTP heartbeat (above) does not audit every
+      // call either, for the same reason — an audit+outbox row per message
+      // would grow those collections unboundedly under normal fleet operation.
+      await c
+        .collection('devices')
+        .updateOne({ tenant_id: device.tenant_id, id: d.id }, { $set: { data: d } }, sessionOptions(c));
+      return { ok: true as const, device: d };
       return d;
     });
   }

@@ -5,6 +5,8 @@ import { AssetsService } from './assets.service';
 import { FindingsService } from './findings.service';
 import { MediaService } from './media.service';
 import { UsersService } from './users.service';
+import { OidcController, OidcService } from './oidc';
+import { MqttGatewayService } from './mqtt-gateway';
 import {
   AssetsController,
   AuthController,
@@ -21,10 +23,18 @@ import {
   exports: [Database, AuthService, SessionGuard],
 })
 class CoreModule {}
-@Module({ controllers: [AuthController, HealthController] })
-class IdentityModule {}
-@Module({ providers: [AssetsService], controllers: [AssetsController], exports: [AssetsService] })
+@Module({
+  providers: [AssetsService, MqttGatewayService],
+  controllers: [AssetsController],
+  exports: [AssetsService, MqttGatewayService],
+})
 class AssetsModule {}
+@Module({
+  imports: [AssetsModule],
+  providers: [OidcService],
+  controllers: [AuthController, HealthController, OidcController],
+})
+class IdentityModule {}
 @Module({
   imports: [AssetsModule],
   providers: [FindingsService],

@@ -34,10 +34,14 @@ import {
 import { digest } from './credentials';
 import { UsersService } from './users.service';
 import { audit, csvCell, identifier, now, parse } from './utils';
+import { MqttGatewayService } from './mqtt-gateway';
 
 @Controller('v1')
 export class HealthController {
-  constructor(@Inject(Database) private readonly db: Database) {}
+  constructor(
+    @Inject(Database) private readonly db: Database,
+    @Inject(MqttGatewayService) private readonly mqtt: MqttGatewayService,
+  ) {}
   @Get('health') health() {
     return { status: 'ok', service: 'roadwatch-api', time: now() };
   }
@@ -78,6 +82,7 @@ export class HealthController {
       storageDriver: process.env.STORAGE_DRIVER || 'local',
       vision,
       automation,
+      mqtt: this.mqtt.status(),
     };
   }
 }
