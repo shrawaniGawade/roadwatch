@@ -510,6 +510,65 @@ export function assertWorkOrderTransition(
   );
 }
 
+export interface CoverageSummary {
+  averagePct: number;
+  totalSegments: number;
+  fullCount: number;
+  partialCount: number;
+  noneCount: number;
+  observedKm: number;
+  totalKm: number;
+}
+/**
+ * Chainage-weighted coverage across a set of segments. `coveragePct` on each segment
+ * is whatever the backend reports; this function does not assert it was computed
+ * from an actual survey pass, only aggregates it honestly.
+ */
+export function coverageSummary(segments: Segment[]): CoverageSummary {
+  const totalM = segments.reduce((sum, s) => sum + (s.chainageEndM - s.chainageStartM), 0);
+  const observedM = segments.reduce(
+    (sum, s) => sum + ((s.chainageEndM - s.chainageStartM) * s.coveragePct) / 100,
+    0,
+  );
+  return {
+    averagePct: totalM ? (observedM / totalM) * 100 : 0,
+    totalSegments: segments.length,
+    fullCount: segments.filter((s) => s.coveragePct >= 100).length,
+    partialCount: segments.filter((s) => s.coveragePct > 0 && s.coveragePct < 100).length,
+    noneCount: segments.filter((s) => s.coveragePct <= 0).length,
+    observedKm: observedM / 1000,
+    totalKm: totalM / 1000,
+  };
+}
+export interface RoadCoverage {
+  roadId: string;
+  roadName: string;
+  region: string;
+  averagePct: number;
+  segmentCount: number;
+  lastSurveyAt: string | null;
+}
+/** Per-road coverage breakdown, most recently surveyed segment date kept per road. */
+export function coverageByRoad(roads: Road[], segments: Segment[]): RoadCoverage[] {
+  return roads
+    .map((road) => {
+      const own = segments.filter((s) => s.roadId === road.id);
+      const lastSurveyAt = own.reduce<string | null>((latest, s) => {
+        if (!s.lastSurveyAt) return latest;
+        return !latest || s.lastSurveyAt > latest ? s.lastSurveyAt : latest;
+      }, null);
+      return {
+        roadId: road.id,
+        roadName: road.name || road.code,
+        region: road.region,
+        averagePct: coverageSummary(own).averagePct,
+        segmentCount: own.length,
+        lastSurveyAt,
+      };
+    })
+    .sort((a, b) => a.averagePct - b.averagePct);
+}
+
 export function dashboardMetrics(data: DashboardData) {
   const active = data.defects.filter((d) => !['closed', 'rejected'].includes(d.status));
   const observed = data.segments.reduce(
