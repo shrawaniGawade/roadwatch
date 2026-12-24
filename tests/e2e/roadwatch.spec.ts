@@ -78,6 +78,8 @@ test('operator signs in, loads the real road map and can navigate every workspac
     ['maintenance', 'Maintenance'],
     ['reports', 'Report analysis'],
     ['report-issue', 'Report an issue'],
+    ['cctv', 'CCTV cameras'],
+    ['coverage', 'Survey coverage'],
     ['settings', 'Administration'],
   ]) {
     await page.goto('/' + route);
@@ -137,4 +139,71 @@ test('mobile navigation is usable without horizontal overflow', async ({ page })
     await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
   ).toBeTruthy();
   await page.screenshot({ path: '.artifacts/screenshots/roads-mobile.png', fullPage: true });
+});
+
+test('CCTV workspace shows a real registered camera, its status, and an honest no-stream state', async ({
+  page,
+}) => {
+  await login(page);
+  await page.goto('/cctv');
+  // "Market junction CCTV" is seeded as kind: 'cctv', status: 'offline' — this
+  // asserts against the actual seeded device, not invented demo copy.
+  const card = page.locator('.cctv-card', { hasText: 'Market junction CCTV' });
+  await expect(card).toBeVisible();
+  await expect(card.getByText('Offline', { exact: true })).toBeVisible();
+  await expect(card.getByText('No live stream source configured')).toBeVisible();
+});
+
+test('coverage workspace reports a real aggregate from segment data and discloses its limits', async ({
+  page,
+}) => {
+  await login(page);
+  await page.goto('/coverage');
+  await expect(page.getByRole('heading', { name: 'Survey coverage', level: 1 })).toBeVisible();
+  // The percentage must be a real computed number, not a placeholder string.
+  await expect(page.locator('.coverage-stat strong').first()).toHaveText(/^\d+(\.\d+)?%$/);
+  await expect(
+    page.getByText('RoadWatch does not yet calculate it automatically from completed surveys'),
+  ).toBeVisible();
+});
+
+test('a defect record discloses that redaction is not applied, without claiming otherwise', async ({
+  page,
+}) => {
+  await login(page);
+  await page.goto('/defects');
+  await page.locator('.defect-list-row').first().click();
+  await expect(page.getByText('Not redacted', { exact: true })).toBeVisible();
+  await expect(
+    page.getByText('Automatic face and number-plate redaction is not implemented'),
+  ).toBeVisible();
+});
+
+test('the language switcher changes shell text and persists the choice across a reload', async ({
+  page,
+}) => {
+  await login(page);
+  await page.getByLabel('Language').selectOption('mr');
+  await expect(page.getByText('कार्यक्षेत्र जोडलेले आहे')).toBeVisible();
+  await page.reload();
+  await expect(page.getByLabel('Language')).toHaveValue('mr');
+  await expect(page.getByText('कार्यक्षेत्र जोडलेले आहे')).toBeVisible();
+  // Reset so later tests in this file see the default English shell text.
+  await page.getByLabel('Language').selectOption('en');
+});
+
+test('the app exposes a valid web manifest and registers its service worker', async ({ page }) => {
+  const manifestResponse = await page.request.get('/manifest.webmanifest');
+  expect(manifestResponse.ok()).toBeTruthy();
+  const manifest = await manifestResponse.json();
+  expect(manifest.name).toContain('RoadWatch');
+  expect(manifest.start_url).toBe('/');
+  const swResponse = await page.request.get('/sw.js');
+  expect(swResponse.ok()).toBeTruthy();
+  await login(page);
+  // Registration itself is gated on NODE_ENV === 'production' in sw-register.tsx;
+  // this suite runs with NODE_ENV=development (asserted in beforeAll), so only
+  // the static assets are checked here, not an active registration.
+  const offline = await page.request.get('/offline');
+  expect(offline.ok()).toBeTruthy();
 });

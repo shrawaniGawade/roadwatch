@@ -14,7 +14,7 @@
     "setup": "node scripts/setup.mjs",
     "dev": "node scripts/dev.mjs",
     "build": "npm run build -w @roadwatch/domain && npm run build -w @roadwatch/storage && npm run build -w @roadwatch/api && npm run build -w @roadwatch/web",
-    "test": "npm run test -w @roadwatch/domain && npm run test -w @roadwatch/storage && npm run test -w @roadwatch/api && npm run test -w @roadwatch/automation",
+    "test": "npm run test -w @roadwatch/domain && npm run test -w @roadwatch/storage && npm run test -w @roadwatch/api && npm run test -w @roadwatch/automation && npm run test -w @roadwatch/web",
     "test:integration": "node --env-file=.env --import tsx --test --test-concurrency=1 tests/*.integration.test.ts tests/*.contract.test.ts",
     "test:e2e": "playwright test",
     "test:vision": ".venv/bin/python -m pytest services/vision/tests services/edge/tests",

@@ -13,6 +13,8 @@ const sections = [
   'reports',
   'report-issue',
   'settings',
+  'cctv',
+  'coverage',
 ];
 
 export function generateStaticParams() {

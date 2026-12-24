@@ -10,7 +10,10 @@ import {
   nearestPointOnRoad,
   assertWorkOrderTransition,
   toCsv,
+  coverageSummary,
+  coverageByRoad,
   type Road,
+  type Segment,
 } from './index';
 const road: Road = {
   id: 'r1',
@@ -84,4 +87,43 @@ test('CSV neutralizes spreadsheet formulas and escapes quotes and newlines', () 
   assert.ok(csv.includes('"\'=SUM(A1)"'));
   assert.ok(csv.includes('"\' +42"'));
   assert.ok(csv.includes('"a""b\nc"'));
+});
+const seg = (coveragePct: number, roadId = 'r1', lastSurveyAt: string | null = null): Segment => ({
+  id: `${roadId}-${coveragePct}-${Math.random()}`,
+  roadId,
+  name: 's',
+  chainageStartM: 0,
+  chainageEndM: 100,
+  coveragePct,
+  lastSurveyAt,
+  geometry: road.geometry,
+});
+test('coverage summary weights by segment length and buckets exactly at the boundaries', () => {
+  const summary = coverageSummary([seg(100), seg(0), seg(50)]);
+  assert.equal(summary.totalSegments, 3);
+  assert.equal(summary.fullCount, 1);
+  assert.equal(summary.noneCount, 1);
+  assert.equal(summary.partialCount, 1);
+  assert.ok(Math.abs(summary.averagePct - 50) < 0.001);
+  assert.equal(coverageSummary([]).averagePct, 0);
+});
+test('coverage by road sorts least-covered first and keeps the most recent survey date per road', () => {
+  const roads: Road[] = [
+    { ...road, id: 'r1', name: 'Road One', region: 'A' },
+    { ...road, id: 'r2', name: 'Road Two', region: 'B' },
+  ];
+  const segments = [
+    seg(20, 'r1', '2026-01-01'),
+    seg(40, 'r1', '2026-02-01'),
+    seg(90, 'r2', '2026-01-15'),
+  ];
+  const result = coverageByRoad(roads, segments);
+  assert.equal(result[0]!.roadId, 'r1');
+  assert.equal(result[0]!.lastSurveyAt, '2026-02-01');
+  assert.equal(result[0]!.segmentCount, 2);
+  assert.equal(result[1]!.roadId, 'r2');
+  // A road with no segments reports zero coverage rather than throwing.
+  const empty = coverageByRoad([{ ...road, id: 'r3' }], []);
+  assert.equal(empty[0]!.averagePct, 0);
+  assert.equal(empty[0]!.segmentCount, 0);
 });

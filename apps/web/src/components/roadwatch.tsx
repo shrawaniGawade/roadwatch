@@ -49,6 +49,7 @@ import {
   Route,
   Search,
   Settings2,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
@@ -68,6 +69,10 @@ import MeasurementEditor from './measurement-editor';
 import ReportIssue from './report-issue';
 import { PriorityAlerts, StepNav, workflowSteps } from './workflow';
 import { Badge, Empty, ErrorMessage, Submit, Field, Dialog } from './ui';
+import CctvView from './cctv';
+import Coverage from './coverage';
+import LanguageSwitcher from './language-switcher';
+import { useTranslation } from '@/lib/i18n';
 import {
   Alerts,
   UserManagement,
@@ -105,6 +110,8 @@ const labels: Record<string, string> = {
   reports: 'Report analysis',
   'report-issue': 'Report an issue',
   settings: 'Administration',
+  cctv: 'CCTV cameras',
+  coverage: 'Coverage',
 };
 const defectTypes = [
   'pothole',
@@ -265,6 +272,7 @@ export function Login() {
 export default function RoadWatch({ section }: { section: string }) {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { t } = useTranslation();
   const [user, setUser] = useState<User | null>(null);
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState('');
@@ -388,6 +396,8 @@ export default function RoadWatch({ section }: { section: string }) {
               ['Maintenance', 'maintenance', Wrench],
               ['Report analysis', 'reports', FileChartColumn],
               ['Report an issue', 'report-issue', Camera],
+              ['CCTV cameras', 'cctv', Video],
+              ['Coverage', 'coverage', Layers],
             ] as const
           ).map(([group, key, Icon]) => (
             <div className="nav-group" key={key}>
@@ -406,16 +416,17 @@ export default function RoadWatch({ section }: { section: string }) {
           ))}
         </nav>
         <div className="sidebar-bottom">
+          <LanguageSwitcher />
           <div className="workspace-status">
             <span className={`live-dot ${error ? 'warning' : ''}`} />
             <div>
-              <strong>{data ? 'Workspace connected' : 'Connecting workspace'}</strong>
+              <strong>{data ? t('shell.workspaceConnected') : 'Connecting workspace'}</strong>
               <small>{data?.isDemo ? 'Demonstration environment' : 'Authorized operations'}</small>
             </div>
           </div>
           <Link href="/settings" className={`nav-item ${section === 'settings' ? 'active' : ''}`}>
             <Settings2 size={19} />
-            <span>Administration</span>
+            <span>{labels.settings}</span>
           </Link>
           <div className="profile">
             <span className="profile-avatar">
@@ -426,7 +437,7 @@ export default function RoadWatch({ section }: { section: string }) {
               <small>{human(user?.role)}</small>
             </div>
             <button
-              aria-label="Sign out"
+              aria-label={t('shell.signOut')}
               className="icon-button"
               disabled={logoutBusy}
               onClick={logout}
@@ -679,6 +690,8 @@ export default function RoadWatch({ section }: { section: string }) {
               {section === 'maintenance' && (
                 <Maintenance data={data} user={user} changed={changed} />
               )}
+              {section === 'cctv' && <CctvView data={data} />}
+              {section === 'coverage' && <Coverage data={data} />}
               {section === 'reports' &&
                 (canExport ? (
                   <Analytics data={data} notify={notify} />
@@ -1076,6 +1089,7 @@ function Defects({
   canReview: boolean;
   changed: (message: string) => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [status, setStatus] = useState('open');
   const [search, setSearch] = useState('');
   const [action, setAction] = useState('confirm');
@@ -1230,6 +1244,17 @@ function Defects({
             <Badge value={current.priority} />
           </div>
           <div className="evidence-view">
+            {(currentJob?.result?.detections?.length || current.evidence?.length) && (
+              // Backend does not implement face/number-plate redaction on any evidence
+              // path (model-detected or manually uploaded). This is informational only:
+              // it neither performs nor claims a redaction, and there is no backend
+              // field to persist a reviewer "approved" state against.
+              <p className="redaction-notice" role="note">
+                <ShieldAlert size={15} aria-hidden />
+                <Badge value="not_redacted">{t('redaction.status')}</Badge>
+                <span>{t('redaction.notice')}</span>
+              </p>
+            )}
             {currentJob?.result?.detections?.length ? (
               <DefectParts
                 defect={current}
