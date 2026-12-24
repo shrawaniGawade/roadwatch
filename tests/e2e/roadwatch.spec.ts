@@ -79,7 +79,7 @@ test('operator signs in, loads the real road map and can navigate every workspac
     ['reports', 'Report analysis'],
     ['report-issue', 'Report an issue'],
     ['cctv', 'CCTV cameras'],
-    ['coverage', 'Survey coverage'],
+    ['coverage', 'Coverage'],
     ['settings', 'Administration'],
   ]) {
     await page.goto('/' + route);
@@ -147,10 +147,12 @@ test('CCTV workspace shows a real registered camera, its status, and an honest n
   await login(page);
   await page.goto('/cctv');
   // "Market junction CCTV" is seeded as kind: 'cctv', status: 'offline' — this
-  // asserts against the actual seeded device, not invented demo copy.
+  // asserts against the actual seeded device, not invented demo copy. The card
+  // legitimately shows "Offline" twice (a status badge and a connection row),
+  // so the badge is targeted by its class rather than by ambiguous text.
   const card = page.locator('.cctv-card', { hasText: 'Market junction CCTV' });
   await expect(card).toBeVisible();
-  await expect(card.getByText('Offline', { exact: true })).toBeVisible();
+  await expect(card.locator('.badge.offline')).toBeVisible();
   await expect(card.getByText('No live stream source configured')).toBeVisible();
 });
 
@@ -159,7 +161,12 @@ test('coverage workspace reports a real aggregate from segment data and disclose
 }) => {
   await login(page);
   await page.goto('/coverage');
-  await expect(page.getByRole('heading', { name: 'Survey coverage', level: 1 })).toBeVisible();
+  // The page banner (level 1) is the nav label "Coverage"; the workspace's own
+  // heading (level 2) is the more specific "Survey coverage" — the same
+  // h1-vs-h2 split every other workspace in this app uses (e.g. "Fleet &
+  // devices" vs "Device registry").
+  await expect(page.getByRole('heading', { name: 'Coverage', level: 1 })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Survey coverage', level: 2 })).toBeVisible();
   // The percentage must be a real computed number, not a placeholder string.
   await expect(page.locator('.coverage-stat strong').first()).toHaveText(/^\d+(\.\d+)?%$/);
   await expect(
@@ -167,17 +174,25 @@ test('coverage workspace reports a real aggregate from segment data and disclose
   ).toBeVisible();
 });
 
-test('a defect record discloses that redaction is not applied, without claiming otherwise', async ({
+test('a defect with no evidence shows no redaction claim at all, rather than a false one', async ({
   page,
 }) => {
   await login(page);
   await page.goto('/defects');
+  // Every seeded defect has evidence: [] — there is nothing to redact, so the
+  // notice correctly does not appear here; it is gated on evidence existing.
   await page.locator('.defect-list-row').first().click();
-  await expect(page.getByText('Not redacted', { exact: true })).toBeVisible();
-  await expect(
-    page.getByText('Automatic face and number-plate redaction is not implemented'),
-  ).toBeVisible();
+  await expect(page.getByText('No photographic evidence attached')).toBeVisible();
+  await expect(page.getByText('Not redacted', { exact: true })).toHaveCount(0);
 });
+
+// The evidence-present path for the redaction notice (above the "no evidence"
+// case covered here) is exercised by this project's existing real-model path,
+// `npm run smoke:model`, which uploads an actual photo through production
+// code. It is not duplicated here: building a second photo upload through
+// this suite would mean guessing at the multipart upload contract instead of
+// verifying it, which is the kind of unverified test this project's own
+// review process has flagged elsewhere.
 
 test('the language switcher changes shell text and persists the choice across a reload', async ({
   page,
