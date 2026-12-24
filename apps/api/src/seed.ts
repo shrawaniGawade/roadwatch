@@ -1,4 +1,4 @@
-import type { Database } from './database';
+import { sessionOptions, type Database } from './database';
 import { hashPassword } from './credentials';
 import {
   assessPriority,
@@ -21,7 +21,7 @@ export async function seed(db: Database) {
   const email = (process.env.SEED_ADMIN_EMAIL || process.env.ADMIN_EMAIL || '').toLowerCase();
   const password = process.env.SEED_ADMIN_PASSWORD || process.env.ADMIN_PASSWORD;
   if (
-    !(await db.query('SELECT id FROM users LIMIT 1')).rowCount &&
+    !(await db.collection('users').findOne({}, { projection: { _id: 1 } })) &&
     (!email || !password || password.length < 12)
   ) {
     throw new Error(
@@ -35,31 +35,61 @@ export async function seed(db: Database) {
     : null;
   const demo = process.env.DEMO_SEED === 'true';
   await db.tx(async (c) => {
-    await c.query('SELECT pg_advisory_xact_lock(71836212)');
-    if ((await c.query('SELECT id FROM users WHERE email=$1', [email])).rowCount) return;
-    await c.query(
-      'INSERT INTO tenants(id,name,is_demo,settings) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING',
-      [
-        DEMO_TENANT,
-        demo ? 'Hyderabad RoadWatch · Demo' : 'RoadWatch',
-        demo,
-        JSON.stringify({
-          organizationName: demo ? 'Hyderabad RoadWatch · Demo' : 'RoadWatch',
-          defaultRegion: 'Central zone',
-          retentionDays: 30,
+    const opts = sessionOptions(c);
+    if (await c.collection('users').findOne({ email }, { ...opts, projection: { _id: 1 } })) return;
+    await c.collection('tenants').updateOne(
+      { id: DEMO_TENANT },
+      {
+        $setOnInsert: {
+          id: DEMO_TENANT,
+          name: demo ? 'Hyderabad RoadWatch · Demo' : 'RoadWatch',
+          is_demo: demo,
+          settings: {
+            organizationName: demo ? 'Hyderabad RoadWatch · Demo' : 'RoadWatch',
+            defaultRegion: 'Central zone',
+            retentionDays: 30,
+            version: 1,
+          },
           version: 1,
-        }),
-      ],
+          created_at: new Date(),
+        },
+      },
+      { ...opts, upsert: true },
     );
-    await c.query(
-      'INSERT INTO users(id,tenant_id,email,name,password_hash,role) VALUES($1,$2,$3,$4,$5,$6)',
-      [fixed(1, 1), DEMO_TENANT, email, 'RoadWatch Administrator', passwordHash, 'admin'],
+    await c.collection('users').updateOne(
+      { email },
+      {
+        $setOnInsert: {
+          id: fixed(1, 1),
+          tenant_id: DEMO_TENANT,
+          email,
+          name: 'RoadWatch Administrator',
+          password_hash: passwordHash,
+          role: 'admin',
+          active: true,
+          created_at: new Date(),
+        },
+      },
+      { ...opts, upsert: true },
     );
     if (teamHash)
       for (const [i, role] of ['reviewer', 'planner', 'crew', 'viewer'].entries()) {
-        await c.query(
-          'INSERT INTO users(id,tenant_id,email,name,password_hash,role) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(email) DO NOTHING',
-          [fixed(1, i + 2), DEMO_TENANT, `${role}@roadwatch.local`, `Demo ${role}`, teamHash, role],
+        const teamEmail = `${role}@roadwatch.local`;
+        await c.collection('users').updateOne(
+          { email: teamEmail },
+          {
+            $setOnInsert: {
+              id: fixed(1, i + 2),
+              tenant_id: DEMO_TENANT,
+              email: teamEmail,
+              name: `Demo ${role}`,
+              password_hash: teamHash,
+              role,
+              active: true,
+              created_at: new Date(),
+            },
+          },
+          { ...opts, upsert: true },
         );
       }
     if (!demo) return;
@@ -153,11 +183,11 @@ export async function seed(db: Database) {
       };
       road.lengthM = lineLengthM(road.geometry);
       roads.push(road);
-      await c.query('INSERT INTO roads(id,tenant_id,data) VALUES($1,$2,$3)', [
-        road.id,
-        DEMO_TENANT,
-        JSON.stringify(road),
-      ]);
+      await c.collection('roads').updateOne(
+        { tenant_id: DEMO_TENANT, id: road.id },
+        { $setOnInsert: { id: road.id, tenant_id: DEMO_TENANT, data: road } },
+        { ...opts, upsert: true },
+      );
       for (const [j, part] of splitRoadSegments(road, 200).entries()) {
         const segment = {
           ...part,
@@ -166,12 +196,18 @@ export async function seed(db: Database) {
           lastSurveyAt: j % 5 === 0 ? null : stamp,
         };
         segments.push(segment);
-        await c.query('INSERT INTO segments(id,tenant_id,road_id,data) VALUES($1,$2,$3,$4)', [
-          segment.id,
-          DEMO_TENANT,
-          road.id,
-          JSON.stringify(segment),
-        ]);
+        await c.collection('segments').updateOne(
+          { tenant_id: DEMO_TENANT, id: segment.id },
+          {
+            $setOnInsert: {
+              id: segment.id,
+              tenant_id: DEMO_TENANT,
+              road_id: road.id,
+              data: segment,
+            },
+          },
+          { ...opts, upsert: true },
+        );
       }
     }
     const devices: Device[] = [
@@ -216,11 +252,11 @@ export async function seed(db: Database) {
       },
     ];
     for (const d of devices)
-      await c.query('INSERT INTO devices(id,tenant_id,data) VALUES($1,$2,$3)', [
-        d.id,
-        DEMO_TENANT,
-        JSON.stringify(d),
-      ]);
+      await c.collection('devices').updateOne(
+        { tenant_id: DEMO_TENANT, id: d.id },
+        { $setOnInsert: { id: d.id, tenant_id: DEMO_TENANT, token_hash: null, data: d } },
+        { ...opts, upsert: true },
+      );
     const survey: Survey = {
       id: fixed(5, 1),
       name: 'Illustrative central-zone survey',
@@ -233,12 +269,18 @@ export async function seed(db: Database) {
       defectsDetected: 18,
       distanceKm: 12.4,
     };
-    await c.query('INSERT INTO surveys(id,tenant_id,device_id,data) VALUES($1,$2,$3,$4)', [
-      survey.id,
-      DEMO_TENANT,
-      survey.deviceId,
-      JSON.stringify(survey),
-    ]);
+    await c.collection('surveys').updateOne(
+      { tenant_id: DEMO_TENANT, id: survey.id },
+      {
+        $setOnInsert: {
+          id: survey.id,
+          tenant_id: DEMO_TENANT,
+          device_id: survey.deviceId,
+          data: survey,
+        },
+      },
+      { ...opts, upsert: true },
+    );
     const types = [
       'pothole',
       'longitudinal_crack',
@@ -299,9 +341,20 @@ export async function seed(db: Database) {
         assessment,
       };
       defects.push(defect);
-      await c.query(
-        'INSERT INTO defects(id,tenant_id,road_id,segment_id,data) VALUES($1,$2,$3,$4,$5)',
-        [defect.id, DEMO_TENANT, road.id, defect.segmentId, JSON.stringify(defect)],
+      await c.collection('defects').updateOne(
+        { tenant_id: DEMO_TENANT, id: defect.id },
+        {
+          $setOnInsert: {
+            id: defect.id,
+            tenant_id: DEMO_TENANT,
+            road_id: road.id,
+            segment_id: defect.segmentId,
+            version: 1,
+            data: defect,
+            location: { type: 'Point', coordinates: [defect.longitude, defect.latitude] },
+          },
+        },
+        { ...opts, upsert: true },
       );
     }
     const order: WorkOrder = {
@@ -317,30 +370,35 @@ export async function seed(db: Database) {
       version: 1,
       notes: 'Demo workflow; no dispatch sent.',
     };
-    await c.query('INSERT INTO work_orders(id,tenant_id,data) VALUES($1,$2,$3)', [
-      order.id,
-      DEMO_TENANT,
-      JSON.stringify(order),
-    ]);
+    await c.collection('work_orders').updateOne(
+      { tenant_id: DEMO_TENANT, id: order.id },
+      { $setOnInsert: { id: order.id, tenant_id: DEMO_TENANT, version: 1, data: order } },
+      { ...opts, upsert: true },
+    );
     for (const id of order.defectIds)
-      await c.query(
-        'INSERT INTO work_order_defects(tenant_id,work_order_id,defect_id) VALUES($1,$2,$3)',
-        [DEMO_TENANT, order.id, id],
+      await c.collection('work_order_defects').updateOne(
+        { tenant_id: DEMO_TENANT, work_order_id: order.id, defect_id: id },
+        { $setOnInsert: { tenant_id: DEMO_TENANT, work_order_id: order.id, defect_id: id } },
+        { ...opts, upsert: true },
       );
-    await c.query(
-      'INSERT INTO audit(id,tenant_id,actor,action,entity_type,entity_id,details) VALUES($1,$2,$3,$4,$5,$6,$7)',
-      [
-        fixed(8, 1),
-        DEMO_TENANT,
-        'System',
-        'demo.seeded',
-        'organization',
-        DEMO_TENANT,
-        JSON.stringify({
-          message:
-            'Illustrative Hyderabad-area fixtures, not official roads or real hazard claims.',
-        }),
-      ],
+    await c.collection('audit').updateOne(
+      { id: fixed(8, 1) },
+      {
+        $setOnInsert: {
+          id: fixed(8, 1),
+          tenant_id: DEMO_TENANT,
+          actor: 'System',
+          action: 'demo.seeded',
+          entity_type: 'organization',
+          entity_id: DEMO_TENANT,
+          details: {
+            message:
+              'Illustrative Hyderabad-area fixtures, not official roads or real hazard claims.',
+          },
+          created_at: new Date(),
+        },
+      },
+      { ...opts, upsert: true },
     );
   });
 }

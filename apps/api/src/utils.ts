@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
-import type { DbClient } from './database';
+import { sessionOptions, type DbContext } from './database';
 import type { Principal } from './security';
 
 export const uuid = () => randomUUID();
@@ -25,7 +25,7 @@ export function missing(entity: string): never {
   throw new NotFoundException({ message: `${entity} was not found.`, code: 'not_found' });
 }
 export async function audit(
-  c: DbClient,
+  c: DbContext,
   actor: Principal,
   action: string,
   entityType: string,
@@ -33,27 +33,33 @@ export async function audit(
   details: unknown = {},
 ) {
   const eventId = uuid();
-  await c.query(
-    'INSERT INTO audit(id,tenant_id,actor,action,entity_type,entity_id,details) VALUES($1,$2,$3,$4,$5,$6,$7)',
-    [
-      eventId,
-      actor.tenantId,
-      actor.name || actor.email,
+  const createdAt = new Date();
+  await c.collection('audit').insertOne(
+    {
+      id: eventId,
+      tenant_id: actor.tenantId,
+      actor: actor.name || actor.email,
       action,
-      entityType,
-      entityId,
-      JSON.stringify(details),
-    ],
+      entity_type: entityType,
+      entity_id: entityId,
+      details,
+      created_at: createdAt,
+    },
+    sessionOptions(c),
   );
-  await c.query(
-    'INSERT INTO outbox(id,tenant_id,event_type,aggregate_id,payload) VALUES($1,$2,$3,$4,$5)',
-    [
-      uuid(),
-      actor.tenantId,
-      action,
-      entityId,
-      JSON.stringify({ auditId: eventId, actorId: actor.id, entityType, details }),
-    ],
+  await c.collection('outbox').insertOne(
+    {
+      id: uuid(),
+      tenant_id: actor.tenantId,
+      event_type: action,
+      aggregate_id: entityId,
+      payload: { auditId: eventId, actorId: actor.id, entityType, details },
+      created_at: createdAt,
+      published_at: null,
+      attempts: 0,
+      last_error: null,
+    },
+    sessionOptions(c),
   );
 }
 export function meters(a: number[], b: number[]) {

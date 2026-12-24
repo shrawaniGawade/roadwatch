@@ -11,14 +11,13 @@ import {
   assertWorkOrderTransition,
   defectTypes,
   estimatedMeasurement,
-  nearestPointOnRoad,
   unknownMeasurement,
   type Defect,
   type PriorityInput,
   type Role,
   type WorkOrder,
 } from '@roadwatch/domain';
-import { Database, DbClient } from './database';
+import { Database, sessionOptions } from './database';
 import { AssetsService } from './assets.service';
 import { Principal, requireRole } from './security';
 import { audit, conflict, identifier, now, parse, uuid } from './utils';
@@ -143,9 +142,17 @@ export class FindingsService {
         assessment,
         priorityInputs,
       };
-      await c.query(
-        'INSERT INTO defects(id,tenant_id,road_id,segment_id,data) VALUES($1,$2,$3,$4,$5)',
-        [id, actor.tenantId, road.id, segmentId, JSON.stringify(defect)],
+      await c.collection('defects').insertOne(
+        {
+          id,
+          tenant_id: actor.tenantId,
+          road_id: road.id,
+          segment_id: segmentId,
+          version: 1,
+          data: defect,
+          location: { type: 'Point', coordinates: [defect.longitude, defect.latitude] },
+        },
+        sessionOptions(c),
       );
       await audit(c, actor, 'defect.reported', 'defect', id, {
         source: 'manual_report',
@@ -215,12 +222,14 @@ export class FindingsService {
       d.severity = d.assessment.severity;
       d.version++;
       d.updatedAt = now();
-      await c.query('UPDATE defects SET version=$3,data=$4 WHERE tenant_id=$1 AND id=$2', [
-        actor.tenantId,
-        id,
-        d.version,
-        JSON.stringify(d),
-      ]);
+      const res = await c
+        .collection('defects')
+        .updateOne(
+          { tenant_id: actor.tenantId, id, version: input.expectedVersion },
+          { $set: { version: d.version, data: d } },
+          sessionOptions(c),
+        );
+      if (res.matchedCount === 0) conflict();
       await audit(c, actor, 'defect.measurements_estimated', 'defect', id, {
         note: input.note,
         version: d.version,
@@ -250,19 +259,16 @@ export class FindingsService {
       body,
     );
     return this.db.tx(async (c) => {
+      const opts = sessionOptions(c);
       const d = await this.assets.get(actor, 'defects', id, c, true);
       if (d.version !== input.expectedVersion) conflict();
       if (input.action === 'reopen') {
         if (!['rejected', 'closed'].includes(d.status))
           throw new ConflictException('Only rejected or closed defects can be reopened.');
-        if (
-          (
-            await c.query(
-              'SELECT defect_id FROM work_order_defects WHERE tenant_id=$1 AND defect_id=$2',
-              [actor.tenantId, id],
-            )
-          ).rowCount
-        )
+        const linked = await c
+          .collection('work_order_defects')
+          .findOne({ tenant_id: actor.tenantId, defect_id: id }, { ...opts, projection: { _id: 1 } });
+        if (linked)
           throw new ConflictException(
             'Reopen the related work order to keep repair status consistent.',
           );
@@ -274,12 +280,14 @@ export class FindingsService {
       }
       d.version++;
       d.updatedAt = now();
-      await c.query('UPDATE defects SET version=$3,data=$4 WHERE tenant_id=$1 AND id=$2', [
-        actor.tenantId,
-        id,
-        d.version,
-        JSON.stringify(d),
-      ]);
+      const res = await c
+        .collection('defects')
+        .updateOne(
+          { tenant_id: actor.tenantId, id, version: input.expectedVersion },
+          { $set: { version: d.version, data: d } },
+          opts,
+        );
+      if (res.matchedCount === 0) conflict();
       await audit(c, actor, `defect.${input.action}`, 'defect', id, {
         reason: input.reason,
         version: d.version,
@@ -304,6 +312,7 @@ export class FindingsService {
     if (new Set(input.defectIds).size !== input.defectIds.length)
       throw new BadRequestException('Defect IDs must be unique.');
     return this.db.tx(async (c) => {
+      const opts = sessionOptions(c);
       const defects = [];
       for (const id of [...input.defectIds].sort()) {
         const d = await this.assets.get(actor, 'defects', id, c, true);
@@ -322,26 +331,30 @@ export class FindingsService {
           version: 1,
           repairReportedBy: null,
         };
-      await c.query('INSERT INTO work_orders(id,tenant_id,data) VALUES($1,$2,$3)', [
-        id,
-        actor.tenantId,
-        JSON.stringify(order),
-      ]);
       for (const d of defects) {
+        const expectedVersion = d.version;
         d.status = 'assigned';
         d.version++;
         d.updatedAt = now();
-        await c.query('UPDATE defects SET version=$3,data=$4 WHERE tenant_id=$1 AND id=$2', [
-          actor.tenantId,
-          d.id,
-          d.version,
-          JSON.stringify(d),
-        ]);
-        await c.query(
-          'INSERT INTO work_order_defects(tenant_id,work_order_id,defect_id) VALUES($1,$2,$3)',
-          [actor.tenantId, id, d.id],
+        const res = await c.collection('defects').updateOne(
+          {
+            tenant_id: actor.tenantId,
+            id: d.id,
+            'data.status': 'confirmed',
+            version: expectedVersion,
+          },
+          { $set: { version: d.version, data: d } },
+          opts,
         );
+        if (res.matchedCount === 0)
+          throw new ConflictException(`${d.code} must be confirmed and unassigned.`);
+        await c
+          .collection('work_order_defects')
+          .insertOne({ tenant_id: actor.tenantId, work_order_id: id, defect_id: d.id }, opts);
       }
+      await c
+        .collection('work_orders')
+        .insertOne({ id, tenant_id: actor.tenantId, version: 1, data: order }, opts);
       await audit(c, actor, 'work_order.created', 'work_order', id, {
         defectIds: input.defectIds,
         crew: input.crew,
@@ -363,6 +376,7 @@ export class FindingsService {
     if (['verify', 'reopen'].includes(input.action)) requireRole(actor, 'admin', 'reviewer');
     else requireRole(actor, 'admin', 'planner', 'crew');
     return this.db.tx(async (c) => {
+      const opts = sessionOptions(c);
       const order = await this.assets.get(actor, 'work_orders', id, c, true);
       if (order.version !== input.expectedVersion) conflict();
       if (input.action === 'verify' && actor.id === order.repairReportedBy)
@@ -388,22 +402,27 @@ export class FindingsService {
       order.notes = input.notes;
       if (input.action === 'report_repair') order.repairReportedBy = actor.id;
       if (input.action === 'reopen') order.repairReportedBy = null;
-      await c.query('UPDATE work_orders SET version=$3,data=$4 WHERE tenant_id=$1 AND id=$2', [
-        actor.tenantId,
-        id,
-        order.version,
-        JSON.stringify(order),
-      ]);
+      const orderRes = await c
+        .collection('work_orders')
+        .updateOne(
+          { tenant_id: actor.tenantId, id, version: input.expectedVersion },
+          { $set: { version: order.version, data: order } },
+          opts,
+        );
+      if (orderRes.matchedCount === 0) conflict();
       for (const d of defects) {
+        const prevVersion = d.version;
         d.status = status;
         d.version++;
         d.updatedAt = now();
-        await c.query('UPDATE defects SET version=$3,data=$4 WHERE tenant_id=$1 AND id=$2', [
-          actor.tenantId,
-          d.id,
-          d.version,
-          JSON.stringify(d),
-        ]);
+        const defRes = await c
+          .collection('defects')
+          .updateOne(
+            { tenant_id: actor.tenantId, id: d.id, version: prevVersion },
+            { $set: { version: d.version, data: d } },
+            opts,
+          );
+        if (defRes.matchedCount === 0) conflict();
       }
       await audit(c, actor, `work_order.${input.action}`, 'work_order', id, {
         notes: input.notes,
@@ -426,26 +445,34 @@ export class FindingsService {
       body,
     );
     return this.db.tx(async (c) => {
-      const row = (
-        await c.query('SELECT settings,version FROM tenants WHERE id=$1 FOR UPDATE', [
-          actor.tenantId,
-        ])
-      ).rows[0];
-      const settings = { ...row.settings, ...input, version: row.version + 1 };
-      await c.query('UPDATE tenants SET name=$2,settings=$3,version=$4 WHERE id=$1', [
-        actor.tenantId,
-        input.organizationName,
-        JSON.stringify(settings),
-        settings.version,
-      ]);
+      const opts = sessionOptions(c);
+      const row = await c
+        .collection('tenants')
+        .findOne(
+          { id: actor.tenantId },
+          { ...opts, projection: { _id: 0, settings: 1, version: 1 } },
+        );
+      if (!row) throw new BadRequestException('Organization was not found.');
+      const settings = { ...(row.settings || {}), ...input, version: row.version + 1 };
+      const tenantRes = await c.collection('tenants').updateOne(
+        { id: actor.tenantId, version: row.version },
+        { $set: { name: input.organizationName, settings, version: settings.version } },
+        opts,
+      );
+      if (tenantRes.matchedCount === 0) conflict();
       let recalculated = 0;
       if (input.priorityPolicy) {
-        const rows = (
-          await c.query(
-            "SELECT id,data FROM defects WHERE tenant_id=$1 AND data->>'status' NOT IN ('closed','rejected') ORDER BY id FOR UPDATE",
-            [actor.tenantId],
+        const rows = await c
+          .collection('defects')
+          .find(
+            {
+              tenant_id: actor.tenantId,
+              'data.status': { $nin: ['closed', 'rejected'] },
+            },
+            { ...opts, projection: { _id: 0, id: 1, data: 1 } },
           )
-        ).rows;
+          .sort({ id: 1 })
+          .toArray();
         for (const row of rows) {
           const d = row.data,
             ageDays = Math.max(0, (Date.now() - Date.parse(d.observedAt)) / 86400000),
@@ -455,12 +482,13 @@ export class FindingsService {
           d.severity = d.assessment.severity;
           d.version++;
           d.updatedAt = now();
-          await c.query('UPDATE defects SET version=$3,data=$4 WHERE tenant_id=$1 AND id=$2', [
-            actor.tenantId,
-            d.id,
-            d.version,
-            JSON.stringify(d),
-          ]);
+          await c
+            .collection('defects')
+            .updateOne(
+              { tenant_id: actor.tenantId, id: d.id },
+              { $set: { version: d.version, data: d } },
+              opts,
+            );
           recalculated++;
         }
       }

@@ -51,16 +51,34 @@ before(async () => {
     'Load .env development test credentials without logging them',
   );
   assert.ok((await fetch(base + '/v1/health')).ok, 'Start the built API before running this suite');
-  await db.query('INSERT INTO tenants(id,name) VALUES($1,$2)', [tenantId, marker]);
+  await db.client.connect();
+  try {
+    const hello = await db.db.command({ hello: 1 });
+    db.transactionsSupported = Boolean(hello?.setName || hello?.msg === 'isdbgrid');
+  } catch {}
+  await db.collection('tenants').insertOne({
+    id: tenantId,
+    name: marker,
+    is_demo: false,
+    settings: {},
+    version: 1,
+    created_at: new Date(),
+  });
   tenantCreated = true;
   const passwordHash = await hashPassword(process.env.SEED_TEAM_PASSWORD);
   for (const role of ['admin', 'reviewer', 'viewer']) {
     const id = randomUUID(),
       email = `${marker}-${role}@example.test`;
-    await db.query(
-      'INSERT INTO users(id,tenant_id,email,name,role,password_hash) VALUES($1,$2,$3,$4,$5,$6)',
-      [id, tenantId, email, marker, role, passwordHash],
-    );
+    await db.collection('users').insertOne({
+      id,
+      tenant_id: tenantId,
+      email,
+      name: marker,
+      role,
+      password_hash: passwordHash,
+      active: true,
+      created_at: new Date(),
+    });
     const response = await request('/auth/login', 'none', 'POST', {
       email,
       password: process.env.SEED_TEAM_PASSWORD,
@@ -126,31 +144,38 @@ before(async () => {
 after(async () => {
   await service?.onModuleDestroy();
   try {
-    if (tenantCreated)
-      await db.tx(async (c: any) => {
-        if ((await c.query("SELECT to_regclass('notifications') AS name")).rows[0].name)
-          await c.query('DELETE FROM notifications WHERE tenant_id=$1', [tenantId]);
-        // Fixed table names; only this suite's unique tenant is removed.
-        for (const table of [
-          'upload_requests',
-          'evidence',
-          'jobs',
-          'media',
-          'work_order_defects',
-          'work_orders',
-          'defects',
-          'calibrations',
-          'surveys',
-          'devices',
-          'segments',
-          'roads',
-          'audit',
-          'outbox',
-          'users',
-        ])
-          await c.query(`DELETE FROM ${table} WHERE tenant_id=$1`, [tenantId]);
-        await c.query('DELETE FROM tenants WHERE id=$1', [tenantId]);
-      });
+    if (tenantCreated) {
+      const userIds = (
+        await db
+          .collection('users')
+          .find({ tenant_id: tenantId }, { projection: { _id: 0, id: 1 } })
+          .toArray()
+      ).map((u: any) => u.id);
+      if (userIds.length) {
+        await db.collection('sessions').deleteMany({ user_id: { $in: userIds } });
+      }
+      await db.collection('notifications').deleteMany({ tenant_id: tenantId });
+      for (const table of [
+        'upload_requests',
+        'evidence',
+        'jobs',
+        'media',
+        'work_order_defects',
+        'work_orders',
+        'defects',
+        'calibrations',
+        'surveys',
+        'devices',
+        'segments',
+        'roads',
+        'audit',
+        'outbox',
+        'users',
+      ]) {
+        await db.collection(table).deleteMany({ tenant_id: tenantId });
+      }
+      await db.collection('tenants').deleteMany({ id: tenantId });
+    }
   } finally {
     await db.onModuleDestroy();
   }
@@ -214,7 +239,8 @@ function result(detections: unknown[]) {
 async function persistFixture(detections: unknown[]) {
   const mediaId = randomUUID(),
     jobId = randomUUID(),
-    lease = randomUUID();
+    lease = randomUUID(),
+    nowDate = new Date();
   // The private evidence body is outside this test boundary; its synthetic storage
   // reference is never decoded or exposed. Root's upload suite tests real storage.
   const media = {
@@ -224,27 +250,37 @@ async function persistFixture(detections: unknown[]) {
     sha256: 'e'.repeat(64),
     metadata: { surveyId: survey.id, capturedAt, calibrationId: calibration.id },
   };
-  await db.query(
-    'INSERT INTO media(id,tenant_id,survey_id,filename,mime_type,storage_key,sha256,size_bytes,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-    [
-      mediaId,
-      tenantId,
-      survey.id,
-      media.filename,
-      media.mime_type,
-      `${tenantId}/${mediaId}`,
-      media.sha256,
-      1,
-      JSON.stringify(media.metadata),
-    ],
-  );
-  const job = (
-    await db.query(
-      "INSERT INTO jobs(id,tenant_id,survey_id,media_id,status,lease_token,lease_until) VALUES($1,$2,$3,$4,'processing',$5,now()+interval '1 hour') RETURNING *",
-      [jobId, tenantId, survey.id, mediaId, lease],
-    )
-  ).rows[0];
-  // Exercise actual transaction/association code against PostgreSQL, without a
+  await db.collection('media').insertOne({
+    id: mediaId,
+    tenant_id: tenantId,
+    survey_id: survey.id,
+    filename: media.filename,
+    mime_type: media.mime_type,
+    storage_key: `${tenantId}/${mediaId}`,
+    sha256: media.sha256,
+    size_bytes: 1,
+    metadata: media.metadata,
+    created_at: nowDate,
+  });
+  const job = {
+    id: jobId,
+    tenant_id: tenantId,
+    survey_id: survey.id,
+    media_id: mediaId,
+    status: 'processing',
+    attempts: 1,
+    retry_limit: 3,
+    error: null,
+    pipeline_version: 'roadwatch-v1',
+    available_at: nowDate,
+    lease_until: new Date(nowDate.getTime() + 3600000),
+    lease_token: lease,
+    created_at: nowDate,
+    updated_at: nowDate,
+    result: null,
+  };
+  await db.collection('jobs').insertOne({ ...job });
+  // Exercise actual transaction/association code against MongoDB, without a
   // running worker claiming a fake model or replacing the deployed vision service.
   await service.commitResult(actor, job, media, result(detections));
   return { jobId, mediaId };
@@ -295,26 +331,29 @@ test('API worker multipart preserves trajectory, calibration, lever arm and unce
     process.env.VISION_URL = `http://127.0.0.1:${address.port}`;
     process.env.VISION_SERVICE_KEY = 'test-only-service-key';
     const fakeDb = {
-      // Lease expiry/failure updates use a transaction-scoped client; the claim
-      // still uses the pool query. Both share this boundary fixture's SQL handler.
-      tx: async (callback: (client: any) => Promise<unknown>) => callback({ query: fakeDb.query }),
-      query: async (sql: string, parameters: unknown[] = []) => {
-        if (sql.includes('RETURNING *'))
-          return {
-            rows: [
-              {
-                id: randomUUID(),
-                tenant_id: tenantId,
-                media_id: randomUUID(),
-                lease_token: parameters[0],
-                attempts: 1,
-                retry_limit: 3,
-              },
-            ],
-          };
-        if (sql.includes('error=$5')) workerFailure = new Error(String(parameters[4]));
-        return { rows: [] };
-      },
+      tx: async (callback: (client: any) => Promise<unknown>) =>
+        callback({ collection: fakeDb.collection }),
+      collection: (name: string) => ({
+        findOneAndUpdate: async (filter: any, update: any) => {
+          if (name === 'jobs' && filter.$expr?.$lt) {
+            return {
+              id: randomUUID(),
+              tenant_id: tenantId,
+              media_id: randomUUID(),
+              lease_token: update.$set.lease_token,
+              attempts: 1,
+              retry_limit: 3,
+            };
+          }
+          // Only the claimed job (matched by its lease) can fail; the expired-lease sweep
+          // is a conditional update that matches nothing in this fake.
+          if (name === 'jobs' && filter?.lease_token && update?.$set?.error) {
+            workerFailure = new Error(String(update.$set.error));
+          }
+          return null;
+        },
+        insertOne: async () => ({ insertedId: randomUUID() }),
+      }),
     };
     instance = new MediaService(fakeDb, { get: async () => calibration });
     instance.readMedia = async () => ({
@@ -443,12 +482,7 @@ test('retained unlocated observation supports authorized, idempotent manual mapp
   assert.equal(job.result.createdDefects, 1);
   assert.equal(job.result.observationDefectIds['0'], a.id);
   assert.equal(
-    (
-      await db.query('SELECT count(*) FROM evidence WHERE tenant_id=$1 AND media_id=$2', [
-        tenantId,
-        fixture.mediaId,
-      ])
-    ).rows[0].count,
-    '1',
+    await db.collection('evidence').countDocuments({ tenant_id: tenantId, media_id: fixture.mediaId }),
+    1,
   );
 });

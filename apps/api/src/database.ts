@@ -1,61 +1,121 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Pool, PoolClient, QueryResultRow } from 'pg';
-import { readFile, readdir } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { ClientSession, Collection, Db, Document, MongoClient } from 'mongodb';
+import { initializeSchema } from './schema';
 import { seed } from './seed';
-import { initializeSpatial } from './spatial';
+import { initializeSpatial, type SpatialMode } from './spatial';
 
-export type DbClient = Pool | PoolClient;
-@Injectable()
-export class Database implements OnModuleInit, OnModuleDestroy {
-  readonly pool: Pool;
-  spatialMode: 'postgis' | 'local_approximation' = 'local_approximation';
-  constructor() {
-    if (!process.env.DATABASE_URL)
-      throw new Error('DATABASE_URL is required; durable PostgreSQL storage must be configured.');
-    this.pool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      max: 12,
-      connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 30000,
-    });
-    this.pool.on('error', (err) => console.error('PostgreSQL pool error:', err.message));
+export interface DbContext {
+  collection<T extends Document = Document>(name: string): Collection<T>;
+  session?: ClientSession;
+}
+
+export function sessionOptions(ctx?: DbContext): { session?: ClientSession } {
+  return ctx?.session ? { session: ctx.session } : {};
+}
+
+export function isDuplicateKeyError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as any;
+  if (err.code === 11000 || err.code === '11000') return true;
+  if (Array.isArray(err.writeErrors)) {
+    return err.writeErrors.some((w: any) => w?.code === 11000 || w?.code === '11000');
   }
-  async onModuleInit() {
-    await this.tx(async (c) => {
-      await c.query('SELECT pg_advisory_xact_lock(71836211)');
-      await c.query(
-        'CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())',
-      );
-      const directory = resolve(__dirname, '../migrations');
-      for (const name of (await readdir(directory)).filter((n) => n.endsWith('.sql')).sort()) {
-        if ((await c.query('SELECT name FROM schema_migrations WHERE name=$1', [name])).rowCount)
-          continue;
-        await c.query(await readFile(resolve(directory, name), 'utf8'));
-        await c.query('INSERT INTO schema_migrations(name) VALUES($1)', [name]);
-      }
+  return false;
+}
+
+export function resolveMongoConfig(): { uri: string; dbName: string } {
+  const uri = process.env.MONGODB_URI || process.env.DATABASE_URL;
+  if (!uri) {
+    throw new Error(
+      'DATABASE_URL (or MONGODB_URI) is required; durable MongoDB storage must be configured.',
+    );
+  }
+  if (!/^mongodb(\+srv)?:\/\//i.test(uri)) {
+    throw new Error('DATABASE_URL must be a valid MongoDB connection URI (mongodb:// or mongodb+srv://).');
+  }
+  let dbName = process.env.MONGODB_DB || 'roadwatch';
+  try {
+    const parsed = new URL(uri);
+    const pathName = parsed.pathname.replace(/^\/+/, '');
+    if (pathName) dbName = decodeURIComponent(pathName);
+  } catch {
+    // Keep default dbName when URI has multiple hosts and URL parsing is skipped.
+  }
+  return { uri, dbName };
+}
+
+@Injectable()
+export class Database implements OnModuleInit, OnModuleDestroy, DbContext {
+  readonly client: MongoClient;
+  readonly db: Db;
+  spatialMode: SpatialMode = 'local_approximation';
+  transactionsSupported = false;
+
+  constructor() {
+    const { uri, dbName } = resolveMongoConfig();
+    this.client = new MongoClient(uri, {
+      maxPoolSize: 12,
+      serverSelectionTimeoutMS: 5000,
+      connectTimeoutMS: 5000,
+      socketTimeoutMS: 30000,
     });
-    this.spatialMode = await initializeSpatial(this.pool);
+    this.db = this.client.db(dbName);
+    this.client.on('error', (err) => console.error('MongoDB client error:', err.message));
+  }
+
+  collection<T extends Document = Document>(name: string): Collection<T> {
+    return this.db.collection<T>(name);
+  }
+
+  async ping(): Promise<void> {
+    await this.db.command({ ping: 1 });
+  }
+
+  async onModuleInit() {
+    await this.client.connect();
+    try {
+      const hello = await this.db.command({ hello: 1 });
+      this.transactionsSupported = Boolean(hello?.setName || hello?.msg === 'isdbgrid');
+    } catch {
+      this.transactionsSupported = false;
+    }
+    if (!this.transactionsSupported) {
+      if (process.env.MONGODB_REQUIRE_TRANSACTIONS === 'true') {
+        throw new Error(
+          'MONGODB_REQUIRE_TRANSACTIONS=true requires a MongoDB replica set or sharded cluster.',
+        );
+      }
+      console.warn(
+        'MongoDB standalone detected (no replica set); multi-document transactions are disabled. Configure --replSet for full ACID transactions.',
+      );
+    }
+    await initializeSchema(this.db);
+    this.spatialMode = await initializeSpatial(this.db);
     await seed(this);
   }
-  query<T extends QueryResultRow = any>(sql: string, values: unknown[] = []) {
-    return this.pool.query<T>(sql, values);
-  }
-  async tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-    const c = await this.pool.connect();
+
+  async tx<T>(
+    fn: (ctx: DbContext) => Promise<T>,
+    options?: { repeatableRead?: boolean },
+  ): Promise<T> {
+    if (!this.transactionsSupported) {
+      return fn(this);
+    }
+    const session = this.client.startSession();
     try {
-      await c.query('BEGIN');
-      const result = await fn(c);
-      await c.query('COMMIT');
-      return result;
-    } catch (err) {
-      await c.query('ROLLBACK');
-      throw err;
+      return await session.withTransaction(
+        async () => fn({ collection: (name) => this.db.collection(name), session }),
+        {
+          readConcern: { level: options?.repeatableRead ? 'snapshot' : 'majority' },
+          writeConcern: { w: 'majority' },
+        },
+      );
     } finally {
-      c.release();
+      await session.endSession();
     }
   }
+
   async onModuleDestroy() {
-    await this.pool.end();
+    await this.client.close();
   }
 }

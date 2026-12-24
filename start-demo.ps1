@@ -94,3 +94,4 @@ Write-Host '=========================================================' -Foregrou
 Write-Host ''
 Write-Host 'Logs: .local\api.log, .local\web.log' -ForegroundColor DarkGray
 Write-Host 'Stop everything:  powershell -File .\stop-demo.ps1' -ForegroundColor DarkGray
+//ucpkwDxOU8iCBxbjC2tMVNZd_BXrxM1Lstp3qbpjBf4

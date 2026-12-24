@@ -1,6 +1,5 @@
-# Stops the RoadWatch demo (web, API and the isolated PostgreSQL cluster).
-$pgBin = 'C:\Program Files\PostgreSQL\18\bin'
-$pgData = 'C:\Users\shraw\roadwatch-pgdata'
+# Stops the RoadWatch demo (web, API and the isolated MongoDB instance).
+$root = $PSScriptRoot
 
 foreach ($port in 3000, 3001) {
   Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
@@ -9,6 +8,6 @@ foreach ($port in 3000, 3001) {
 }
 Write-Host 'Web and API stopped.' -ForegroundColor Green
 
-$env:Path = "$pgBin;C:\Windows\system32;C:\Windows"
-& "$pgBin\pg_ctl.exe" -D $pgData stop -m fast *> $null
+Set-Location $root
+node scripts/database.mjs stop
 if ($LASTEXITCODE -eq 0) { Write-Host 'Database stopped.' -ForegroundColor Green }

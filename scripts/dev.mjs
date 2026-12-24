@@ -10,8 +10,8 @@ process.chdir(root);
 if (!existsSync('.env') || !existsSync('.venv/bin/python'))
   throw new Error('Run npm run setup first.');
 process.loadEnvFile('.env');
-if (process.env.DATABASE_URL === 'postgresql://roadwatch@127.0.0.1:55432/roadwatch')
-  database('start');
+if (process.env.DATABASE_URL?.startsWith('mongodb://127.0.0.1:27017/roadwatch'))
+  await database('start');
 for (const workspace of ['@roadwatch/domain', '@roadwatch/storage', '@roadwatch/api']) {
   if (spawnSync('npm', ['run', 'build', '-w', workspace], { stdio: 'inherit' }).status !== 0)
     process.exit(1);
@@ -86,7 +86,7 @@ try {
   );
   await ready(`http://localhost:${process.env.WEB_PORT || 3000}/login`);
   console.log(
-    '\nRoadWatch ready: http://localhost:3000\nCredentials: .local/credentials.txt\nModel status and ingestion errors are visible in Surveys. Ctrl+C stops services; PostgreSQL remains available.\n',
+    '\nRoadWatch ready: http://localhost:3000\nCredentials: .local/credentials.txt\nModel status and ingestion errors are visible in Surveys. Ctrl+C stops services; MongoDB remains available.\n',
   );
 } catch (error) {
   console.error(error);

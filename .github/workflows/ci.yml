@@ -6,25 +6,31 @@ jobs:
   application:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgis/postgis:17-3.5
-        env:
-          POSTGRES_DB: roadwatch
-          POSTGRES_USER: roadwatch
-          POSTGRES_PASSWORD: ci-database-only
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U roadwatch -d roadwatch"
-          --health-interval 5s --health-timeout 5s --health-retries 12
     env:
-      DATABASE_URL: postgresql://roadwatch:ci-database-only@127.0.0.1:5432/roadwatch
-      POSTGIS_REQUIRED: "true"
+      DATABASE_URL: mongodb://127.0.0.1:27017/roadwatch?replicaSet=rs0
+      SPATIAL_REQUIRED: "true"
+      MONGODB_REQUIRE_TRANSACTIONS: "true"
       NODE_ENV: development
       DEMO_SEED: "true"
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Start MongoDB replica set
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:8.0 mongod --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec mongo mongosh --quiet --eval "db.adminCommand('ping').ok" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec mongo mongosh --quiet --eval "rs.initiate({_id:'rs0', members:[{_id:0, host:'127.0.0.1:27017'}]})"
+          for i in $(seq 1 30); do
+            if docker exec mongo mongosh --quiet --eval "quit(db.hello().isWritablePrimary ? 0 : 1)" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
       - uses: actions/setup-node@v4
         with: {node-version: "24", cache: npm}
       - uses: astral-sh/setup-uv@v6
@@ -34,6 +40,8 @@ jobs:
       - run: uv pip install --python .venv/bin/python --no-deps -e services/vision -e services/edge
       - run: node scripts/setup.mjs --env-only
       - run: npm run build
+        # next build fails prerendering /_global-error when NODE_ENV is "development".
+        env: {NODE_ENV: production}
       - run: npm test
       - run: npm run test:vision
       - run: npx playwright install --with-deps chromium
