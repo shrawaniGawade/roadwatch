@@ -34,11 +34,11 @@ Stop everything with `powershell -File .\stop-demo.ps1`.
 | Screen | What it shows |
 |---|---|
 | **Dashboard** (`/`) | 4 KPI cards, interactive map with priority markers + legend, inspection queue, coverage table, audit feed |
-| **Pothole detection** (`/detection`) | Drag-and-drop upload, image preview, live job queue, detection result panel |
+| **Report an issue** (`/report-issue`) | 3 steps: pick the road and click the map (or use the mock coordinate), take a photo, send. The model result opens as a pop-up |
 | **Defect review** (`/defects`) | Search/filter, full evidence detail, measurements, confirm/reject workflow |
 | **Road network** (`/roads`) | 6 roads, chainage segments, coverage, GeoJSON import |
 | **Fleet & devices** (`/fleet`) | Device registry, calibration status, upload backlog |
-| **Surveys & capture** (`/surveys`) | Camera capture, evidence upload, processing jobs |
+| **Surveys & capture** (`/surveys`) | Camera capture, evidence upload (result opens as a pop-up), processing jobs |
 | **Maintenance** (`/maintenance`) | Work orders, crew assignment, verified repairs |
 | **Reports & analytics** (`/reports`) | 5 stat tiles, daily volume bar chart, resolved-vs-pending, defect-type donut, priority + severity bars, coverage bars, latest reports table, CSV/GeoJSON/JSON export |
 | **Administration** (`/settings`) | Org settings, users, roles, audit trail |
@@ -62,11 +62,10 @@ Stop everything with `powershell -File .\stop-demo.ps1`.
    *"Unknown measurements stay unknown — we never fill a missing depth with
    zero, because zero is a different measurement."*
 
-4. **(1.5 min) Pothole detection.** Drop the sample photo onto the page — the
-   preview appears. Click **Upload and queue detection**. Show the job appearing
-   in **Detection history** as `Queued`, and the result panel saying
-   *"Waiting for the vision service — no result is invented in the meantime."*
-   Then say the honest line below.
+4. **(1.5 min) Report an issue.** Pick a road, click **Use mock coordinate** (or click the
+   road on the map), take or choose a photo, then **Send issue**. A pop-up opens with the
+   model result: *No pothole detected*, *This is not a road image* (only when the pipeline
+   says so), or the list of detections. Then say the honest line below.
 
 5. **(1 min) Defect review.** Open RW-2401. Show length/width/depth marked
    **Estimated** and area **Unknown**. Then **Report defect**, fill the form,

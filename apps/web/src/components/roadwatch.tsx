@@ -47,7 +47,6 @@ import {
   Radio,
   RefreshCw,
   Route,
-  ScanLine,
   Search,
   Settings2,
   ShieldCheck,
@@ -63,7 +62,11 @@ import {
 import { api, ApiError, download, write } from '@/lib/api';
 import RoadMap from './road-map';
 import Analytics from './analytics';
-import DetectionWorkspace from './detection';
+import DetectionPopup from './detection-popup';
+import DefectParts, { partColor, type DefectWithSource } from './defect-parts';
+import MeasurementEditor from './measurement-editor';
+import ReportIssue from './report-issue';
+import { PriorityAlerts, StepNav, workflowSteps } from './workflow';
 import { Badge, Empty, ErrorMessage, Submit, Field, Dialog } from './ui';
 import {
   Alerts,
@@ -94,13 +97,13 @@ type Modal = 'report' | 'device' | 'survey' | 'import' | 'work-order' | null;
 type Notice = { text: string; kind: 'success' | 'error' };
 const labels: Record<string, string> = {
   overview: 'Dashboard',
-  detection: 'Pothole detection',
   defects: 'Defect review',
   roads: 'Road network',
   fleet: 'Fleet & devices',
   surveys: 'Surveys & capture',
   maintenance: 'Maintenance',
-  reports: 'Reports & analytics',
+  reports: 'Report analysis',
+  'report-issue': 'Report an issue',
   settings: 'Administration',
 };
 const defectTypes = [
@@ -217,12 +220,7 @@ export function Login() {
         </div>
       </section>
       <section className="login-form-wrap">
-        <form
-          className="login-form"
-          onSubmit={login}
-          method="post"
-          action="/login"
-        >
+        <form className="login-form" onSubmit={login} method="post" action="/login">
           <div className="mobile-brand">
             <Brand />
           </div>
@@ -249,11 +247,7 @@ export function Login() {
               required
             />
           </Field>
-          <button
-            className="button primary login-submit"
-            disabled={busy || !ready}
-            type="submit"
-          >
+          <button className="button primary login-submit" disabled={busy || !ready} type="submit">
             {busy || !ready ? <LoaderCircle size={18} className="spin" /> : null}
             {busy ? 'Signing in…' : ready ? 'Sign in to workspace' : 'Preparing…'}
             {ready && !busy ? <ArrowRight size={18} /> : null}
@@ -337,16 +331,7 @@ export default function RoadWatch({ section }: { section: string }) {
   const canReport = user ? ['admin', 'planner', 'reviewer', 'crew'].includes(user.role) : false;
   const canPlan = user ? ['admin', 'planner'].includes(user.role) : false;
   const canReview = user ? ['admin', 'reviewer'].includes(user.role) : false;
-  const nav = [
-    { key: 'overview', icon: Gauge },
-    { key: 'detection', icon: ScanLine },
-    { key: 'defects', icon: CircleAlert },
-    { key: 'roads', icon: Route },
-    { key: 'fleet', icon: Truck },
-    { key: 'surveys', icon: Camera },
-    { key: 'maintenance', icon: Wrench },
-    { key: 'reports', icon: FileChartColumn },
-  ];
+  const steps = workflowSteps(data);
   async function logout() {
     setLogoutBusy(true);
     try {
@@ -384,19 +369,40 @@ export default function RoadWatch({ section }: { section: string }) {
           <ChevronDown size={14} />
         </div>
         <nav aria-label="Main navigation">
-          {nav.map((item) => (
-            <Link
-              key={item.key}
-              className={`nav-item ${section === item.key ? 'active' : ''}`}
-              href={item.key === 'overview' ? '/' : `/${item.key}`}
-              onClick={() => setSidebar(false)}
-            >
-              <item.icon size={19} />
-              <span>{labels[item.key]}</span>
-              {item.key === 'defects' && pending > 0 && (
-                <span className="nav-count">{pending}</span>
-              )}
-            </Link>
+          <Link
+            className={`nav-item ${section === 'overview' ? 'active' : ''}`}
+            href="/"
+            onClick={() => setSidebar(false)}
+          >
+            <Gauge size={19} />
+            <span>{labels.overview}</span>
+          </Link>
+          <StepNav
+            steps={steps}
+            section={section}
+            pending={pending}
+            onNavigate={() => setSidebar(false)}
+          />
+          {(
+            [
+              ['Maintenance', 'maintenance', Wrench],
+              ['Report analysis', 'reports', FileChartColumn],
+              ['Report an issue', 'report-issue', Camera],
+            ] as const
+          ).map(([group, key, Icon]) => (
+            <div className="nav-group" key={key}>
+              <div className="nav-group-head">
+                <span>{group}</span>
+              </div>
+              <Link
+                className={`nav-item ${section === key ? 'active' : ''}`}
+                href={`/${key}`}
+                onClick={() => setSidebar(false)}
+              >
+                <Icon size={19} />
+                <span>{labels[key]}</span>
+              </Link>
+            </div>
           ))}
         </nav>
         <div className="sidebar-bottom">
@@ -545,7 +551,10 @@ export default function RoadWatch({ section }: { section: string }) {
                       fleet: 'Your eyes on the road, connected to one workspace.',
                       surveys: 'Capture road evidence and follow every processing step.',
                       maintenance: 'From confirmed defect to an independently verified repair.',
-                      reports: 'Clear evidence for field teams, planners, and road owners.',
+                      reports:
+                        'Understand the numbers: what was found, where, and how reliable it is.',
+                      'report-issue':
+                        'Three steps: mark the spot, take a photo, send it for detection.',
                       settings: 'Manage your organization and trace changes across the workspace.',
                     } as Record<string, string>
                   )[section]
@@ -610,6 +619,7 @@ export default function RoadWatch({ section }: { section: string }) {
               )}
             </div>
           </div>
+          <PriorityAlerts data={data} role={user?.role} section={section} />
           {data?.isDemo && (
             <div className="demo-banner">
               <Layers size={15} />
@@ -644,13 +654,6 @@ export default function RoadWatch({ section }: { section: string }) {
                   onReview={() => router.push(`/defects?id=${selected?.id ?? ''}`)}
                 />
               )}
-              {section === 'detection' && (
-                <DetectionWorkspace
-                  data={data}
-                  notify={notify}
-                  onUploadComplete={() => changed('Detection page refreshed.')}
-                />
-              )}
               {section === 'defects' && (
                 <Defects
                   data={data}
@@ -664,6 +667,14 @@ export default function RoadWatch({ section }: { section: string }) {
               {section === 'fleet' && <Fleet data={data} user={user} changed={changed} />}
               {section === 'surveys' && (
                 <Surveys data={data} user={user} changed={changed} notify={notify} />
+              )}
+              {section === 'report-issue' && (
+                <ReportIssue
+                  data={data}
+                  role={user?.role}
+                  notify={notify}
+                  onDone={() => reload()}
+                />
               )}
               {section === 'maintenance' && (
                 <Maintenance data={data} user={user} changed={changed} />
@@ -1070,12 +1081,36 @@ function Defects({
   const [action, setAction] = useState('confirm');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [jobs, setJobs] = useState<ProcessingJob[]>([]);
+  const stamp = (d: Defect) => Date.parse(d.observedAt) || Date.parse(d.updatedAt) || 0;
+  // Newest evidence first. Ties fall back to the last update, then the code, so the order is stable.
   const visible = data.defects
     .filter((d) => status === 'all' || (status === 'open' ? activeDefect(d) : d.status === status))
-    .filter((d) =>
-      `${d.code} ${d.roadName} ${d.type}`.toLowerCase().includes(search.toLowerCase()),
+    .filter((d) => `${d.code} ${d.roadName} ${d.type}`.toLowerCase().includes(search.toLowerCase()))
+    .sort(
+      (a, b) =>
+        stamp(b) - stamp(a) ||
+        (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) ||
+        a.code.localeCompare(b.code),
     );
-  const current = selected ?? visible[0];
+  const current = (selected ?? visible[0]) as DefectWithSource | undefined;
+  const jobFor = (d?: DefectWithSource) => jobs.find((j) => j.id === d?.jobId);
+  const currentJob = jobFor(current);
+  const loadJobs = useCallback(async () => {
+    try {
+      setJobs(await api<ProcessingJob[]>('/jobs'));
+    } catch {
+      /* The parts view is optional. The photo still shows without it. */
+    }
+  }, []);
+  useEffect(() => {
+    void loadJobs();
+  }, [loadJobs, data.defects.length]);
+  useEffect(() => {
+    // A defect from a photo whose job is not loaded yet: fetch again once.
+    if (current?.jobId && !jobs.some((j) => j.id === current.jobId)) void loadJobs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.id]);
   useEffect(() => {
     setError('');
     setAction(current && ['rejected', 'closed'].includes(current.status) ? 'reopen' : 'confirm');
@@ -1097,27 +1132,6 @@ function Defects({
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Review could not be saved.');
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function recordMeasurements(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!current) return;
-    const form = new FormData(event.currentTarget);
-    setBusy(true);
-    setError('');
-    try {
-      await write(`/defects/${current.id}/measurements`, {
-        expectedVersion: current.version,
-        lengthM: numeric(form, 'lengthM'),
-        widthM: numeric(form, 'widthM'),
-        depthMm: numeric(form, 'depthMm'),
-        note: textField(form, 'measurementNote'),
-      });
-      await changed(`Field estimates saved for ${current.code}.`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Field estimates could not be saved.');
     } finally {
       setBusy(false);
     }
@@ -1177,6 +1191,16 @@ function Defects({
               <MapPin size={13} />
               {d.roadName}
             </p>
+            {(() => {
+              const src = d as DefectWithSource;
+              const total = jobFor(src)?.result?.detections?.length ?? 0;
+              return total > 1 && src.observationIndex != null ? (
+                <p className="part-chip">
+                  <span style={{ background: partColor(src.observationIndex) }} />
+                  Part {src.observationIndex + 1} of {total} in one photo
+                </p>
+              ) : null;
+            })()}
             <footer>
               <span>{chainage(d.chainageM)}</span>
               <Badge value={d.status} />
@@ -1206,7 +1230,15 @@ function Defects({
             <Badge value={current.priority} />
           </div>
           <div className="evidence-view">
-            {current.evidence?.length ? (
+            {currentJob?.result?.detections?.length ? (
+              <DefectParts
+                defect={current}
+                job={currentJob}
+                defects={data.defects}
+                onOpenDefect={onSelect}
+                canPlace={canReview}
+              />
+            ) : current.evidence?.length ? (
               current.evidence.map((evidence) => (
                 <EvidenceMedia key={evidence.id} evidence={evidence} code={current.code} />
               ))
@@ -1236,63 +1268,16 @@ function Defects({
             </div>
           </div>
           {canReview && ['candidate', 'confirmed'].includes(current.status) && (
-            <form
-              className="review-form"
-              onSubmit={recordMeasurements}
+            <MeasurementEditor
               key={`measure-${current.id}-${current.version}`}
-            >
-              <h3>Add field estimates</h3>
-              <p>
-                Enter only dimensions checked at the road. Values stay marked estimated until
-                independently verified. Area is an estimated length × width rectangle.
-              </p>
-              <div className="form-grid">
-                <Field label="Length (m)">
-                  <input
-                    name="lengthM"
-                    type="number"
-                    step="any"
-                    min="0.001"
-                    max="1000"
-                    placeholder="Unknown"
-                  />
-                </Field>
-                <Field label="Width (m)">
-                  <input
-                    name="widthM"
-                    type="number"
-                    step="any"
-                    min="0.001"
-                    max="100"
-                    placeholder="Unknown"
-                  />
-                </Field>
-                <Field label="Depth (mm)">
-                  <input
-                    name="depthMm"
-                    type="number"
-                    step="any"
-                    min="0.1"
-                    max="3000"
-                    placeholder="Unknown"
-                  />
-                </Field>
-                <Field label="How were these values estimated?" wide>
-                  <textarea
-                    name="measurementNote"
-                    minLength={5}
-                    maxLength={2000}
-                    rows={2}
-                    required
-                    placeholder="Describe the field measurement or reference used…"
-                  />
-                </Field>
-              </div>
-              <ErrorMessage>{error}</ErrorMessage>
-              <div className="form-actions">
-                <Submit busy={busy}>Save field estimates</Submit>
-              </div>
-            </form>
+              defect={current}
+              part={
+                current.observationIndex != null
+                  ? currentJob?.result?.detections?.[current.observationIndex]
+                  : undefined
+              }
+              onSaved={changed}
+            />
           )}
           <div className="detail-section two-column">
             <div>
@@ -1710,6 +1695,7 @@ function Surveys({
   const [jobsError, setJobsError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [resultJobId, setResultJobId] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [shot, setShot] = useState<File | null>(null);
@@ -1884,7 +1870,8 @@ function Surveys({
     setBusy(true);
     setError('');
     try {
-      await api('/uploads', { method: 'POST', body: form });
+      const uploaded = await api<{ jobId?: string }>('/uploads', { method: 'POST', body: form });
+      if (uploaded?.jobId) setResultJobId(uploaded.jobId);
       setShot(null);
       setShotUrl('');
       setCaptureCoords(null);
@@ -2208,6 +2195,7 @@ function Surveys({
           </Empty>
         )}
       </section>
+      {resultJobId && <DetectionPopup jobId={resultJobId} onClose={() => setResultJobId('')} />}
       {inspecting && jobs.find((job) => job.id === inspecting) && (
         <JobObservations
           job={jobs.find((job) => job.id === inspecting)!}
