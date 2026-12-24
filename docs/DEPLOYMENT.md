@@ -140,7 +140,19 @@ hashes. The helper uses `mongodump --archive --gzip` and stores local evidence h
 For S3, maintain a separate versioned object backup. A database dump alone is not a
 full recovery plan.
 
-Restore into a separate empty database with `mongorestore --archive=database.archive --gzip`, attach a separate
+Restore into a separate empty database, for example:
+
+```sh
+mongorestore --uri "mongodb://restore-host:27017/?replicaSet=rs0" \
+  --archive=database.archive --gzip \
+  --nsFrom='roadwatch.*' --nsTo='roadwatch_restore.*'
+```
+
+Leave the database path out of `--uri` when you use `--nsFrom`/`--nsTo`. With
+Database Tools 100.14.0, a URI such as `mongodb://host/roadwatch_restore` acts like
+`--db`: every namespace is skipped as "not included" and the tool still reports
+"0 document(s) restored successfully" with exit code 0. Always check collection and
+document counts after a restore. Attach a separate
 evidence copy, compare manifest hashes against media records, then run authentication,
 map, private-evidence and maintenance smoke tests. Only cut over after verification.
 Use point-in-time recovery and off-host encrypted backups for actual operations.
