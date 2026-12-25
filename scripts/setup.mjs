@@ -7,8 +7,11 @@ import { database } from './database.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 process.chdir(root);
+const windows = process.platform === 'win32';
+const venvPython = windows ? '.venv/Scripts/python.exe' : '.venv/bin/python';
 const run = (command, args) => {
-  const r = spawnSync(command, args, { stdio: 'inherit' });
+  // npm is npm.cmd on Windows, which Node only launches through a shell.
+  const r = spawnSync(command, args, { stdio: 'inherit', shell: windows && command === 'npm' });
   if (r.status !== 0) throw new Error(`${command} failed`);
 };
 mkdirSync('.local', { recursive: true });
@@ -30,25 +33,32 @@ if (!existsSync('.env')) {
   console.log('Generated local secrets. Credentials saved to .local/credentials.txt.');
 }
 process.loadEnvFile('.env');
-if (process.env.DATABASE_URL?.startsWith('mongodb://127.0.0.1:27017/roadwatch'))
+if (
+  !process.env.MONGODB_URI &&
+  process.env.DATABASE_URL?.startsWith('mongodb://127.0.0.1:27017/roadwatch')
+)
   await database('start');
 if (!process.argv.includes('--env-only')) {
   run('npm', ['ci']);
-  if (!existsSync('.venv/bin/python')) run('uv', ['venv', '--python', '3.12', '.venv']);
+  if (!existsSync(venvPython)) run('uv', ['venv', '--python', '3.12', '.venv']);
+  // The lock is resolved on Linux. On Windows it omits colorama (a Windows-only pytest
+  // dependency), so install the locked set hash-verified without resolution, then add it.
   run('uv', [
     'pip',
     'install',
     '--python',
-    '.venv/bin/python',
+    venvPython,
     '--require-hashes',
+    ...(windows ? ['--no-deps'] : []),
     '-r',
     'requirements-dev.lock',
   ]);
+  if (windows) run('uv', ['pip', 'install', '--python', venvPython, 'colorama==0.4.6']);
   run('uv', [
     'pip',
     'install',
     '--python',
-    '.venv/bin/python',
+    venvPython,
     '--no-deps',
     '-e',
     'services/vision',

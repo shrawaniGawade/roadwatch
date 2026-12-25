@@ -26,7 +26,7 @@ test('local evidence persists across instances, refuses overwrite and blocks tra
   }
 });
 
-test('local evidence refuses a symlink as the object', async () => {
+test('local evidence refuses a symlink as the object', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'roadwatch-symlink-'));
   try {
     const store = new LocalEvidenceStore(root);
@@ -34,7 +34,13 @@ test('local evidence refuses a symlink as the object', async () => {
     await store.put(key, Buffer.from('original'));
     await store.remove(key);
     await writeFile(join(root, 'sensitive'), 'do not read');
-    await symlink(join(root, 'sensitive'), join(root, key));
+    try {
+      await symlink(join(root, 'sensitive'), join(root, key));
+    } catch (error: any) {
+      // Windows refuses symlink creation without Developer Mode or admin rights.
+      if (error?.code === 'EPERM') return t.skip('OS does not permit creating symlinks');
+      throw error;
+    }
     await assert.rejects(store.read(key));
   } finally {
     await rm(root, { recursive: true, force: true });

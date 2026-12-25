@@ -7,16 +7,23 @@ import { database } from './database.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 process.chdir(root);
-if (!existsSync('.env') || !existsSync('.venv/bin/python'))
-  throw new Error('Run npm run setup first.');
+const windows = process.platform === 'win32';
+const venvPython = windows ? '.venv/Scripts/python.exe' : '.venv/bin/python';
+// npm is npm.cmd on Windows, which Node only launches through a shell.
+const npmOptions = { stdio: 'inherit', shell: windows };
+if (!existsSync('.env') || !existsSync(venvPython)) throw new Error('Run npm run setup first.');
 process.loadEnvFile('.env');
-if (process.env.DATABASE_URL?.startsWith('mongodb://127.0.0.1:27017/roadwatch'))
+// MONGODB_URI (e.g. Atlas) takes priority over DATABASE_URL; only start local MongoDB when it is the target.
+if (
+  !process.env.MONGODB_URI &&
+  process.env.DATABASE_URL?.startsWith('mongodb://127.0.0.1:27017/roadwatch')
+)
   await database('start');
 for (const workspace of ['@roadwatch/domain', '@roadwatch/storage', '@roadwatch/api']) {
-  if (spawnSync('npm', ['run', 'build', '-w', workspace], { stdio: 'inherit' }).status !== 0)
+  if (spawnSync('npm', ['run', 'build', '-w', workspace], npmOptions).status !== 0)
     process.exit(1);
 }
-if (spawnSync('npm', ['run', 'predev', '-w', '@roadwatch/web'], { stdio: 'inherit' }).status !== 0)
+if (spawnSync('npm', ['run', 'predev', '-w', '@roadwatch/web'], npmOptions).status !== 0)
   process.exit(1);
 const children = [];
 let closing = false;
@@ -59,7 +66,7 @@ async function ready(url) {
 process.on('SIGINT', () => shutdown());
 process.on('SIGTERM', () => shutdown());
 try {
-  launch('vision', resolve('.venv/bin/python'), [
+  launch('vision', resolve(venvPython), [
     '-m',
     'uvicorn',
     'roadwatch_vision.app:app',

@@ -47,8 +47,9 @@ async function ensureReplicaSet() {
       }
       return;
     }
-    if (!hello.setName && hello.msg !== 'isdbgrid') {
+    if (!hello.setName && !hello.isreplicaset && hello.msg !== 'isdbgrid') {
       // Standalone instance without --replSet; nothing to initiate.
+      // (A --replSet member with no config yet reports isreplicaset: true and falls through.)
       return;
     }
   } catch (error) {

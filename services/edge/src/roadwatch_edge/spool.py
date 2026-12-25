@@ -13,6 +13,9 @@ class SpoolFull(RuntimeError): pass
 
 
 def fsync_directory(path):
+    # Windows cannot open a directory as a file descriptor, and NTFS has no directory
+    # fsync; os.replace is already atomic there. POSIX keeps the durable rename barrier.
+    if os.name=="nt": return
     fd=os.open(path,os.O_RDONLY)
     try: os.fsync(fd)
     finally: os.close(fd)

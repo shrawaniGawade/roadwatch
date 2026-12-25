@@ -33,15 +33,21 @@ export function resolveMongoConfig(): { uri: string; dbName: string } {
   if (!/^mongodb(\+srv)?:\/\//i.test(uri)) {
     throw new Error('DATABASE_URL must be a valid MongoDB connection URI (mongodb:// or mongodb+srv://).');
   }
-  let dbName = process.env.MONGODB_DB || 'roadwatch';
+  return { uri, dbName: databaseNameFromUri(uri) || process.env.MONGODB_DB || 'roadwatch' };
+}
+
+/**
+ * Reads the database path segment without WHATWG URL parsing, which rejects multi-host
+ * seed lists (e.g. Atlas standard connection strings) and would silently drop the name.
+ */
+export function databaseNameFromUri(uri: string): string | undefined {
+  const match = /^mongodb(?:\+srv)?:\/\/[^/?#]*\/([^?#]*)/i.exec(uri);
+  if (!match?.[1]) return undefined;
   try {
-    const parsed = new URL(uri);
-    const pathName = parsed.pathname.replace(/^\/+/, '');
-    if (pathName) dbName = decodeURIComponent(pathName);
+    return decodeURIComponent(match[1]);
   } catch {
-    // Keep default dbName when URI has multiple hosts and URL parsing is skipped.
+    return undefined;
   }
-  return { uri, dbName };
 }
 
 @Injectable()
