@@ -27,6 +27,18 @@ test('resolveMongoConfig parses MongoDB URIs and rejects invalid schemes', () =>
       dbName: 'roadwatch_atlas',
     });
 
+    // Multi-host seed lists (Atlas standard strings) must keep their database name.
+    process.env.MONGODB_URI =
+      'mongodb://u:p%40ss@h0.example.net:27017,h1.example.net:27017,h2.example.net:27017/roadwatch_seed?ssl=true&replicaSet=atlas-abc';
+    assert.equal(resolveMongoConfig().dbName, 'roadwatch_seed');
+
+    // No path: MONGODB_DB, then the default.
+    process.env.MONGODB_URI = 'mongodb+srv://u:p@cluster.example.net/?retryWrites=true';
+    assert.equal(resolveMongoConfig().dbName, 'roadwatch');
+    process.env.MONGODB_DB = 'roadwatch_named';
+    assert.equal(resolveMongoConfig().dbName, 'roadwatch_named');
+    delete process.env.MONGODB_DB;
+
     delete process.env.MONGODB_URI;
     process.env.DATABASE_URL = 'postgresql://roadwatch@127.0.0.1:5432/roadwatch';
     assert.throws(() => resolveMongoConfig(), /valid MongoDB connection URI/);

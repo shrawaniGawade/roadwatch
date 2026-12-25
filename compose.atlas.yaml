@@ -1,0 +1,21 @@
+# Optional override: run RoadWatch against MongoDB Atlas instead of the bundled database.
+#
+#   docker compose --env-file .env.compose.local -f compose.yaml -f compose.atlas.yaml up --build -d
+#
+# Put MONGODB_URI (mongodb+srv://...) only in the private, untracked env file.
+# The application prefers MONGODB_URI over DATABASE_URL, so a local DATABASE_URL cannot
+# override Atlas. Allow the host's egress IP in Atlas Network Access; do not use 0.0.0.0/0.
+services:
+  database:
+    # The bundled MongoDB does not start unless this profile is requested explicitly.
+    profiles: [local-database]
+  api:
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI to the Atlas connection string}
+    depends_on: !override
+      vision: {condition: service_healthy}
+  automation:
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI to the Atlas connection string}
+    # Atlas is outside the internal-only private network, so the worker needs egress.
+    networks: [private, public]

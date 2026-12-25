@@ -18,13 +18,13 @@ export function overdueEvent(order, tenantId, now = Date.now()) {
 function resolveMongoConfig() {
   const uri = process.env.MONGODB_URI || process.env.DATABASE_URL;
   if (!uri) throw new Error('DATABASE_URL (or MONGODB_URI) is required');
-  let dbName = process.env.MONGODB_DB || 'roadwatch';
+  // Read the path without WHATWG URL parsing, which rejects multi-host seed lists.
+  const match = /^mongodb(?:\+srv)?:\/\/[^/?#]*\/([^?#]*)/i.exec(uri);
+  let pathName;
   try {
-    const parsed = new URL(uri);
-    const pathName = parsed.pathname.replace(/^\/+/, '');
-    if (pathName) dbName = decodeURIComponent(pathName);
+    pathName = match?.[1] ? decodeURIComponent(match[1]) : undefined;
   } catch {}
-  return { uri, dbName };
+  return { uri, dbName: pathName || process.env.MONGODB_DB || 'roadwatch' };
 }
 
 async function ensureCollection(db, name) {

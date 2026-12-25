@@ -53,6 +53,14 @@ initializes MongoDB `2dsphere` geospatial indexes on roads, segments and defects
 Compose database configuration is for a controlled single-host deployment; it is not a
 complete managed-database IAM/TLS configuration.
 
+To use MongoDB Atlas instead of the bundled database, put `MONGODB_URI=mongodb+srv://...`
+in the private Compose env file and add the override:
+`docker compose --env-file .env.compose.local -f compose.yaml -f compose.atlas.yaml up --build -d`.
+The override skips the bundled `database` service, passes `MONGODB_URI` to the API and
+automation worker, and gives the worker outbound network access. `MONGODB_URI` takes
+priority over `DATABASE_URL` in every service. Allow only the host's egress IP in Atlas
+Network Access, and give the database user `readWrite` on the RoadWatch database.
+
 ## Evidence storage
 
 Local storage uses generated tenant/object UUID keys, exclusive writes, restrictive
