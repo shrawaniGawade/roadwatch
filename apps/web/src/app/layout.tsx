@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+// @fontsource/inter is not installed in this workspace; Manrope is used instead.
 import '@fontsource/manrope/400.css';
 import '@fontsource/manrope/500.css';
 import '@fontsource/manrope/600.css';
