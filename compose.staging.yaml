@@ -1,0 +1,63 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# RoadWatch — Staging compose override
+#
+# Extends compose.yaml + compose.atlas.yaml for CD pipeline deployment.
+# Never run standalone. Always combine all three:
+#
+#   docker compose \
+#     --env-file .env.staging \
+#     -f compose.yaml \
+#     -f compose.atlas.yaml \
+#     -f compose.staging.yaml \
+#     up -d
+#
+# The CD pipeline passes APP_IMAGE and VISION_IMAGE via .env.staging so that
+# the exact GHCR image SHA deployed matches the build step.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  api:
+    # Use the image built and pushed by the CD pipeline (pinned to commit SHA).
+    # Falls back to compose.yaml local build if APP_IMAGE is not set.
+    image: ${APP_IMAGE:-roadwatch-app:local}
+    environment:
+      # Sentry error tracking — no-op when empty.
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      # Disable demo seed in staging.
+      DEMO_SEED: "false"
+    # Publish API port to loopback only — Caddy or nginx terminates TLS.
+    ports: []
+    restart: always
+
+  web:
+    image: ${APP_IMAGE:-roadwatch-app:local}
+    restart: always
+
+  automation:
+    image: ${APP_IMAGE:-roadwatch-app:local}
+    restart: always
+
+  vision:
+    # Use the image built and pushed by the CD pipeline.
+    image: ${VISION_IMAGE:-roadwatch-vision:local}
+    restart: always
+
+  # Caddy reverse proxy — handles TLS termination for the staging server.
+  # Reads the domain from STAGING_CADDY_DOMAIN env var.
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      - ./infra/Caddyfile.staging:/etc/caddy/Caddyfile:ro
+    networks: [public]
+    depends_on:
+      - web
+
+volumes:
+  caddy_data:
+  caddy_config:

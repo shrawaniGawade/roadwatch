@@ -1,0 +1,28 @@
+# RoadWatch staging Caddyfile
+# Reads {$STAGING_DOMAIN} from the environment — set it in .env.staging.
+# Caddy automatically provisions a Let's Encrypt TLS certificate.
+
+{$STAGING_DOMAIN:staging.example.com} {
+  encode zstd gzip
+
+  # 34 MB to match API upload limit
+  request_body {
+    max_size 34MB
+  }
+
+  # All traffic proxied to Next.js web container on port 3000
+  reverse_proxy web:3000
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+    X-Content-Type-Options nosniff
+    X-Frame-Options DENY
+    Referrer-Policy strict-origin-when-cross-origin
+  }
+
+  log {
+    output stdout
+    format json
+    level INFO
+  }
+}

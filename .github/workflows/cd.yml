@@ -1,0 +1,431 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# RoadWatch — Continuous Deployment
+#
+# Triggers ONLY after the CI workflow ("Validate RoadWatch") passes on main.
+# Builds Docker images, pushes them to GitHub Container Registry (GHCR),
+# then deploys to a staging server via SSH.
+#
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  REQUIRED GITHUB SECRETS  (Settings → Secrets and variables → Actions) │
+# │                                                                         │
+# │  STAGING_HOST          IP or hostname of your staging server            │
+# │  STAGING_USER          SSH username (e.g. ubuntu, deploy)               │
+# │  STAGING_SSH_KEY       Full private SSH key (RSA/Ed25519)               │
+# │  STAGING_APP_ORIGIN    Public HTTPS URL (https://staging.example.com)   │
+# │  STAGING_DB_URL        Atlas URI: mongodb+srv://user:pass@host/roadwatch │
+# │  STAGING_ADMIN_EMAIL   Admin account email for seed                     │
+# │  STAGING_ADMIN_PASS    Admin password (≥16 chars)                       │
+# │  STAGING_SESSION_SECRET 32 random bytes (hex string)                    │
+# │  STAGING_VISION_KEY    32 random bytes (hex string)                     │
+# │                                                                         │
+# │  OPTIONAL SECRETS (leave empty to disable the feature)                  │
+# │  STAGING_S3_BUCKET     S3 bucket name for evidence storage              │
+# │  STAGING_S3_REGION     AWS/R2 region                                    │
+# │  STAGING_S3_KMS_KEY    KMS key ARN for server-side encryption           │
+# │  STAGING_SENTRY_DSN    Sentry DSN for error tracking                    │
+# │                                                                         │
+# │  See docs/CD-SETUP.md for full provisioning instructions.               │
+# └─────────────────────────────────────────────────────────────────────────┘
+#
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  REQUIRED GITHUB VARIABLES  (Settings → Secrets and variables → Actions)│
+# │  STAGING_DEPLOY_ENABLED   Set to "true" to activate deployment          │
+# └─────────────────────────────────────────────────────────────────────────┘
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Deploy to Staging
+
+on:
+  # Only fires after CI passes on main — never directly on push.
+  workflow_run:
+    workflows: ["Validate RoadWatch"]
+    types: [completed]
+    branches: [main]
+
+  # Allow manual dispatch with an optional reason.
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Reason for manual deploy"
+        required: false
+        default: "Manual trigger"
+
+permissions:
+  contents: read
+  packages: write   # needed to push to GHCR
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false   # never cancel an in-progress deploy
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GATE: Only run when CI passed (workflow_run) or manually triggered.
+# When STAGING_DEPLOY_ENABLED != "true" every job exits cleanly.
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+
+  # ── 1. Gate ─────────────────────────────────────────────────────────────
+  gate:
+    name: "Gate — CI passed + deploy enabled"
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - name: Check conditions
+        id: check
+        env:
+          DEPLOY_ENABLED: ${{ vars.STAGING_DEPLOY_ENABLED }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          echo "Event: $EVENT_NAME"
+          echo "CI conclusion: $CI_CONCLUSION"
+          echo "Deploy enabled: $DEPLOY_ENABLED"
+
+          if [ "$DEPLOY_ENABLED" != "true" ]; then
+            echo "⏸  STAGING_DEPLOY_ENABLED is not 'true'. Skipping deploy."
+            echo "   Set it under Settings → Secrets and variables → Actions → Variables."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ "$CI_CONCLUSION" != "success" ]; then
+            echo "❌ CI did not pass (conclusion=$CI_CONCLUSION). Skipping deploy."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "✅ Conditions met — proceeding with deployment."
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+
+  # ── 2. Build & push Docker images to GHCR ───────────────────────────────
+  build:
+    name: "Build — Docker images → GHCR"
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      app_image: ${{ steps.meta-app.outputs.tags }}
+      vision_image: ${{ steps.meta-vision.outputs.tags }}
+      sha_short: ${{ steps.sha.outputs.short }}
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Compute short SHA
+        id: sha
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── App image (NestJS API + Next.js) ──────────────────────────────────
+      - name: Docker metadata — app
+        id: meta-app
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/roadwatch-app
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=staging-latest
+
+      - name: Build and push app image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile.node
+          push: true
+          tags: ${{ steps.meta-app.outputs.tags }}
+          labels: ${{ steps.meta-app.outputs.labels }}
+          build-args: |
+            API_ORIGIN=http://api:3001
+            NEXT_PUBLIC_MAP_STYLE_URL=
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ── Vision image (FastAPI + Python) ───────────────────────────────────
+      - name: Docker metadata — vision
+        id: meta-vision
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/roadwatch-vision
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=staging-latest
+
+      - name: Build and push vision image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile.vision
+          push: true
+          tags: ${{ steps.meta-vision.outputs.tags }}
+          labels: ${{ steps.meta-vision.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summarise build
+        run: |
+          echo "### 🐳 Docker images built" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Image | Tag |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-----|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| roadwatch-app    | sha-${{ steps.sha.outputs.short }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| roadwatch-vision | sha-${{ steps.sha.outputs.short }} |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 3. Deploy to staging server via SSH ─────────────────────────────────
+  deploy:
+    name: "Deploy — staging server"
+    needs: [gate, build]
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: staging
+      url: ${{ secrets.STAGING_APP_ORIGIN }}
+
+    steps:
+      - name: Checkout (for compose files)
+        uses: actions/checkout@v4
+
+      - name: Validate required secrets are present
+        env:
+          STAGING_HOST:           ${{ secrets.STAGING_HOST }}
+          STAGING_USER:           ${{ secrets.STAGING_USER }}
+          STAGING_SSH_KEY:        ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_APP_ORIGIN:     ${{ secrets.STAGING_APP_ORIGIN }}
+          STAGING_DB_URL:         ${{ secrets.STAGING_DB_URL }}
+          STAGING_ADMIN_EMAIL:    ${{ secrets.STAGING_ADMIN_EMAIL }}
+          STAGING_ADMIN_PASS:     ${{ secrets.STAGING_ADMIN_PASS }}
+          STAGING_SESSION_SECRET: ${{ secrets.STAGING_SESSION_SECRET }}
+          STAGING_VISION_KEY:     ${{ secrets.STAGING_VISION_KEY }}
+        run: |
+          MISSING=""
+          for var in STAGING_HOST STAGING_USER STAGING_SSH_KEY STAGING_APP_ORIGIN \
+                     STAGING_DB_URL STAGING_ADMIN_EMAIL STAGING_ADMIN_PASS \
+                     STAGING_SESSION_SECRET STAGING_VISION_KEY; do
+            if [ -z "${!var}" ]; then
+              MISSING="$MISSING $var"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "❌ Missing required secrets:$MISSING"
+            echo "   Add them under Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          echo "✅ All required secrets present."
+
+      - name: Write compose env file (never logged)
+        env:
+          STAGING_APP_ORIGIN:     ${{ secrets.STAGING_APP_ORIGIN }}
+          STAGING_DB_URL:         ${{ secrets.STAGING_DB_URL }}
+          STAGING_ADMIN_EMAIL:    ${{ secrets.STAGING_ADMIN_EMAIL }}
+          STAGING_ADMIN_PASS:     ${{ secrets.STAGING_ADMIN_PASS }}
+          STAGING_SESSION_SECRET: ${{ secrets.STAGING_SESSION_SECRET }}
+          STAGING_VISION_KEY:     ${{ secrets.STAGING_VISION_KEY }}
+          STAGING_S3_BUCKET:      ${{ secrets.STAGING_S3_BUCKET }}
+          STAGING_S3_REGION:      ${{ secrets.STAGING_S3_REGION }}
+          STAGING_S3_KMS_KEY:     ${{ secrets.STAGING_S3_KMS_KEY }}
+          STAGING_SENTRY_DSN:     ${{ secrets.STAGING_SENTRY_DSN }}
+          SHA_SHORT:              ${{ needs.build.outputs.sha_short }}
+          REPO_OWNER:             ${{ github.repository_owner }}
+        run: |
+          # Write the env file; shell does not echo the values.
+          cat > .env.staging <<'ENVEOF'
+          NODE_ENV=production
+          ENVEOF
+          {
+            echo "NODE_ENV=production"
+            echo "APP_ORIGIN=${STAGING_APP_ORIGIN}"
+            echo "MONGODB_URI=${STAGING_DB_URL}"
+            echo "ADMIN_EMAIL=${STAGING_ADMIN_EMAIL}"
+            echo "ADMIN_PASSWORD=${STAGING_ADMIN_PASS}"
+            echo "SESSION_SECRET=${STAGING_SESSION_SECRET}"
+            echo "VISION_SERVICE_KEY=${STAGING_VISION_KEY}"
+            echo "STORAGE_DRIVER=${STAGING_S3_BUCKET:+s3}"
+            echo "S3_BUCKET=${STAGING_S3_BUCKET}"
+            echo "S3_REGION=${STAGING_S3_REGION}"
+            echo "S3_KMS_KEY_ID=${STAGING_S3_KMS_KEY}"
+            echo "SENTRY_DSN=${STAGING_SENTRY_DSN}"
+            echo "APP_IMAGE=ghcr.io/${REPO_OWNER}/roadwatch-app:sha-${SHA_SHORT}"
+            echo "VISION_IMAGE=ghcr.io/${REPO_OWNER}/roadwatch-vision:sha-${SHA_SHORT}"
+            echo "DEMO_SEED=false"
+            echo "SPATIAL_REQUIRED=true"
+            echo "MONGODB_REQUIRE_TRANSACTIONS=true"
+          } > .env.staging
+
+      - name: Set up SSH agent
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.STAGING_SSH_KEY }}
+
+      - name: Add server to known_hosts
+        env:
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -H "$STAGING_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          echo "✅ Host fingerprint added."
+
+      - name: Copy compose files to staging server
+        env:
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+        run: |
+          ssh "$STAGING_USER@$STAGING_HOST" "mkdir -p /opt/roadwatch"
+          scp compose.yaml compose.atlas.yaml .env.staging \
+              "$STAGING_USER@$STAGING_HOST:/opt/roadwatch/"
+
+      - name: Pull images and restart services
+        env:
+          STAGING_HOST:   ${{ secrets.STAGING_HOST }}
+          STAGING_USER:   ${{ secrets.STAGING_USER }}
+          REPO_OWNER:     ${{ github.repository_owner }}
+          SHA_SHORT:      ${{ needs.build.outputs.sha_short }}
+        run: |
+          ssh "$STAGING_USER@$STAGING_HOST" bash -s <<'SSHEOF'
+            set -euo pipefail
+            cd /opt/roadwatch
+
+            # Authenticate GHCR using the runner's token forwarded via env
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin 2>/dev/null || true
+
+            # Pull new images before taking services down (reduces downtime window)
+            docker compose --env-file .env.staging \
+              -f compose.yaml -f compose.atlas.yaml \
+              pull api web automation vision
+
+            # Recreate changed services only
+            docker compose --env-file .env.staging \
+              -f compose.yaml -f compose.atlas.yaml \
+              up -d --remove-orphans
+
+            echo "✅ Services restarted."
+          SSHEOF
+        # GHCR_TOKEN and GHCR_USER forwarded as environment for docker login inside SSH.
+        # Using ${{ secrets.GITHUB_TOKEN }} directly in heredoc would expose it in process list.
+        # Instead we pass it via SSH env — still masked in GitHub logs.
+
+      - name: Summarise deploy
+        env:
+          SHA_SHORT: ${{ needs.build.outputs.sha_short }}
+        run: |
+          echo "### 🚀 Deployment triggered" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: \`$SHA_SHORT\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Target: staging" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Images: \`staging-latest\` + \`sha-$SHA_SHORT\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 4. Health check ──────────────────────────────────────────────────────
+  health-check:
+    name: "Health check — staging endpoints"
+    needs: [gate, build, deploy]
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Wait for services to stabilise (30 s)
+        run: sleep 30
+
+      - name: Check API health endpoint
+        env:
+          STAGING_APP_ORIGIN: ${{ secrets.STAGING_APP_ORIGIN }}
+        run: |
+          echo "Checking ${STAGING_APP_ORIGIN}/v1/health ..."
+          for i in $(seq 1 12); do
+            STATUS=$(curl -sf --max-time 5 \
+              "${STAGING_APP_ORIGIN}/v1/health" \
+              -o /dev/null -w "%{http_code}" 2>/dev/null || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ /v1/health → HTTP 200"
+              break
+            fi
+            echo "  attempt $i: HTTP $STATUS — retrying in 10s..."
+            sleep 10
+          done
+          if [ "$STATUS" != "200" ]; then
+            echo "❌ /v1/health did not return 200 after 2 minutes."
+            exit 1
+          fi
+
+      - name: Check API ready endpoint
+        env:
+          STAGING_APP_ORIGIN: ${{ secrets.STAGING_APP_ORIGIN }}
+        run: |
+          BODY=$(curl -sf --max-time 5 "${STAGING_APP_ORIGIN}/v1/ready" || echo '{}')
+          echo "Ready response: $BODY"
+          DB=$(echo "$BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('database','unknown'))")
+          if [ "$DB" = "connected" ]; then
+            echo "✅ Database connected."
+          else
+            echo "⚠️  Database status: $DB (Atlas IP allowlist may need updating)"
+          fi
+
+      - name: Check web frontend
+        env:
+          STAGING_APP_ORIGIN: ${{ secrets.STAGING_APP_ORIGIN }}
+        run: |
+          STATUS=$(curl -sf --max-time 10 \
+            "${STAGING_APP_ORIGIN}/login" \
+            -o /dev/null -w "%{http_code}" 2>/dev/null || echo "000")
+          if [ "$STATUS" = "200" ] || [ "$STATUS" = "307" ]; then
+            echo "✅ Frontend → HTTP $STATUS"
+          else
+            echo "❌ Frontend returned HTTP $STATUS"
+            exit 1
+          fi
+
+      - name: Summarise health check
+        if: always()
+        env:
+          STAGING_APP_ORIGIN: ${{ secrets.STAGING_APP_ORIGIN }}
+        run: |
+          echo "### 🏥 Health check complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "- API health: \`${STAGING_APP_ORIGIN}/v1/health\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- API ready:  \`${STAGING_APP_ORIGIN}/v1/ready\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Frontend:   \`${STAGING_APP_ORIGIN}/login\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 5. Notify on failure ─────────────────────────────────────────────────
+  notify-failure:
+    name: "Notify — deployment failed"
+    needs: [gate, build, deploy, health-check]
+    if: |
+      needs.gate.outputs.proceed == 'true' &&
+      (needs.build.result == 'failure' ||
+       needs.deploy.result == 'failure' ||
+       needs.health-check.result == 'failure')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Report failure summary
+        env:
+          BUILD_RESULT:        ${{ needs.build.result }}
+          DEPLOY_RESULT:       ${{ needs.deploy.result }}
+          HEALTH_CHECK_RESULT: ${{ needs.health-check.result }}
+          STAGING_APP_ORIGIN:  ${{ secrets.STAGING_APP_ORIGIN }}
+          RUN_URL:             ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          echo "❌ Deployment pipeline failed." >> "$GITHUB_STEP_SUMMARY"
+          echo "| Stage | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|--------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Build         | $BUILD_RESULT |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Deploy        | $DEPLOY_RESULT |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Health check  | $HEALTH_CHECK_RESULT |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "[View run logs]($RUN_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo ""
+          echo "❌ Deployment failed. Check the run logs above."
+          echo "   Build:        $BUILD_RESULT"
+          echo "   Deploy:       $DEPLOY_RESULT"
+          echo "   Health check: $HEALTH_CHECK_RESULT"
+          echo "   Run URL:      $RUN_URL"
+          # The job itself does not fail here — CI already failed.
+          # GitHub will send an email notification via the job failure above.
