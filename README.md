@@ -1,5 +1,11 @@
 # RoadWatch
 
+[![CI](https://github.com/shrawaniGawade/roadwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/shrawaniGawade/roadwatch/actions/workflows/ci.yml)
+[![Issues](https://img.shields.io/github/issues/shrawaniGawade/roadwatch)](https://github.com/shrawaniGawade/roadwatch/issues)
+[![Milestones](https://img.shields.io/badge/milestones-4-blue)](https://github.com/shrawaniGawade/roadwatch/milestones)
+
+> **Project tracker:** [Issues](https://github.com/shrawaniGawade/roadwatch/issues) · [Milestones](https://github.com/shrawaniGawade/roadwatch/milestones) · [v1.0 Development](https://github.com/shrawaniGawade/roadwatch/milestone/1) · [v1.1 Testing & QA](https://github.com/shrawaniGawade/roadwatch/milestone/2) · [v1.2 CI/CD & Staging](https://github.com/shrawaniGawade/roadwatch/milestone/3) · [v1.3 Production](https://github.com/shrawaniGawade/roadwatch/milestone/4)
+
 Road-condition observations, geospatial review and accountable maintenance in one
 web application. This is a working multi-service codebase with durable storage,
 real model adapters, an offline camera collector, deployment files and automated
