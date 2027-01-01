@@ -1,158 +1,234 @@
 /* =====================================================================
-   CCTV cameras, survey coverage, redaction notice, language switcher and the
-   offline fallback page. Uses the existing palette and spacing variables
-   defined in globals.css (--navy, --muted, --line, --blue, --orange, --teal).
+   CCTV cameras, survey coverage, redaction notice, language switcher
+   and the offline fallback page.
+   Premium Dark-Accent redesign — matches globals.css + analytics.css.
+   Uses palette variables: --accent, --success, --warning, --danger,
+   --navy, --muted, --line, --blue, --orange, --teal, --surface, --bg.
+   ===================================================================== */
+
+/* =====================================================================
+   LANGUAGE SWITCHER
    ===================================================================== */
 
 .language-switcher {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
+  padding: 5px 10px;
   margin-bottom: 8px;
   border: 1px solid var(--line);
   border-radius: 8px;
+  background: var(--surface);
   color: var(--muted);
+  transition: border-color 0.15s ease;
 }
+
+.language-switcher:focus-within {
+  border-color: var(--accent);
+}
+
 .language-switcher select {
   border: none;
   background: transparent;
   color: var(--navy);
   font-size: 12px;
   font-weight: 600;
+  cursor: pointer;
+  outline: none;
 }
+
+/* =====================================================================
+   CCTV GRID
+   ===================================================================== */
 
 .cctv-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(285px, 1fr));
   gap: 14px;
 }
+
 .cctv-card {
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface);
-  padding: 14px;
+  padding: 15px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 11px;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
 }
+
+.cctv-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-lg);
+}
+
 .cctv-card header {
   display: flex;
   align-items: center;
   gap: 10px;
 }
+
 .cctv-card header > div {
   flex: 1;
   display: flex;
   flex-direction: column;
 }
+
 .cctv-meta {
   display: grid;
   gap: 8px;
   margin: 0;
 }
+
 .cctv-meta > div {
   display: flex;
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
 }
+
 .cctv-meta dt {
   color: var(--muted);
 }
+
 .cctv-meta dd {
   margin: 0;
   display: flex;
   align-items: center;
   gap: 4px;
   text-align: right;
+  font-weight: 600;
+  color: var(--navy);
 }
+
 .cctv-stream {
   border: 1px dashed var(--line);
   border-radius: 10px;
   padding: 8px;
+  background: #f8fafc;
+  overflow: hidden;
 }
-.status-online {
-  color: var(--teal);
-}
-.status-degraded {
-  color: var(--orange);
-}
-.status-offline {
-  color: var(--muted);
-}
+
+/* Status colours */
+.status-online   { color: var(--success); font-weight: 700; }
+.status-degraded { color: var(--warning); font-weight: 700; }
+.status-offline  { color: var(--muted);   font-weight: 600; }
+
+/* =====================================================================
+   SURVEY COVERAGE
+   ===================================================================== */
 
 .coverage-filters {
   display: flex;
   gap: 12px;
   flex-wrap: wrap;
 }
+
 .coverage-filters label {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 11px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--muted);
 }
+
 .coverage-stats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px;
   margin: 14px 0;
 }
+
 .coverage-stat {
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 12px 14px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
 }
+
+.coverage-stat:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-md);
+}
+
 .coverage-stat span {
-  font-size: 11px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
   color: var(--muted);
 }
+
 .coverage-stat strong {
-  font-size: 22px;
+  font-size: 24px;
+  letter-spacing: -0.5px;
+  font-weight: 800;
+  color: var(--navy);
 }
+
 .coverage-note {
   display: flex;
   gap: 8px;
   align-items: flex-start;
   font-size: 12px;
   color: var(--muted);
-  background: var(--canvas);
-  border-radius: 8px;
-  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 13px;
   margin: 0 0 14px;
 }
+
 .coverage-bar {
   display: inline-block;
   width: 90px;
   height: 6px;
   background: var(--line);
-  border-radius: 4px;
+  border-radius: 99px;
   overflow: hidden;
   vertical-align: middle;
   margin-right: 6px;
 }
+
 .coverage-bar span {
   display: block;
   height: 100%;
-  background: var(--blue);
+  background: linear-gradient(90deg, var(--accent) 0%, #818cf8 100%);
+  border-radius: 99px;
+  transition: width 0.4s ease;
 }
+
+/* =====================================================================
+   REDACTION NOTICE
+   ===================================================================== */
 
 .redaction-notice {
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 12px;
-  color: var(--muted);
-  background: var(--blue-soft);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin: 0 0 10px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid #c7d2fe;
+  border-radius: 9px;
+  padding: 9px 12px;
+  margin: 0 0 11px;
+  font-weight: 600;
 }
+
+/* =====================================================================
+   OFFLINE FALLBACK
+   ===================================================================== */
 
 .offline-fallback {
   max-width: 420px;
@@ -160,4 +236,16 @@
   text-align: center;
   padding: 0 20px;
   color: var(--navy);
+}
+
+.offline-fallback h2 {
+  font-size: 22px;
+  margin-bottom: 10px;
+}
+
+.offline-fallback p {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.75;
+  margin-bottom: 20px;
 }

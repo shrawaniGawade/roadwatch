@@ -1373,7 +1373,7 @@ function Defects({
               </p>
             )}
             <ul>
-              {current.assessment.reasons.map((reason, index) => (
+              {(current.assessment.reasons ?? []).map((reason, index) => (
                 <li key={index}>{reason}</li>
               ))}
             </ul>
@@ -1390,7 +1390,7 @@ function Defects({
                     </tr>
                   </thead>
                   <tbody>
-                    {current.assessment.components.map((item) => (
+                    {(current.assessment.components ?? []).map((item) => (
                       <tr key={item.key}>
                         <td>
                           {item.label}
